@@ -149,8 +149,8 @@ CREATE TABLE binary_record (
     batch_id uuid NOT NULL
         REFERENCES batch(batch_id) ON DELETE RESTRICT,
     content_sha256 sha256_hex NOT NULL,
-    content_md5 md5_hex NOT NULL,
-    size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
+    content_md5 md5_hex,
+    size_bytes bigint CHECK (size_bytes IS NULL OR size_bytes >= 0),
     original_filename text,
     format text,
     architecture text,
@@ -176,7 +176,9 @@ COMMENT ON TABLE binary_record IS
 
 CREATE TABLE fidbf (
     fidbf_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    binary_id uuid NOT NULL
+    -- Compatibility pointer for pre-aggregate clients.  New code resolves the
+    -- complete set through fidbf_binary_membership.
+    binary_id uuid
         REFERENCES binary_record(binary_id) ON DELETE RESTRICT,
     storage_path text NOT NULL CHECK (btrim(storage_path) <> ''),
     sha256 sha256_hex NOT NULL,
@@ -191,7 +193,22 @@ CREATE TABLE fidbf (
 );
 
 COMMENT ON TABLE fidbf IS
-    'One opaque FIDBF object for a Binary. Its contents are not assumed to be queryable by this schema.';
+    'One opaque FIDBF object. Aggregate files can describe many Binaries through fidbf_binary_membership.';
+
+CREATE TABLE fidbf_binary_membership (
+    fidbf_id uuid NOT NULL
+        REFERENCES fidbf(fidbf_id) ON DELETE RESTRICT,
+    binary_id uuid NOT NULL
+        REFERENCES binary_record(binary_id) ON DELETE RESTRICT,
+    domain_path text,
+    ordinal integer NOT NULL CHECK (ordinal >= 0),
+    PRIMARY KEY (fidbf_id, binary_id),
+    UNIQUE (fidbf_id, ordinal),
+    UNIQUE NULLS NOT DISTINCT (fidbf_id, domain_path)
+);
+
+COMMENT ON TABLE fidbf_binary_membership IS
+    'Ordered membership of Binary programs in one FIDBF object; domain_path preserves the analyst supplied FID domain identity.';
 
 CREATE TABLE function_record (
     function_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -214,7 +231,7 @@ CREATE TABLE function_record (
     is_thunk boolean NOT NULL DEFAULT false,
     UNIQUE (function_id, binary_id),
     FOREIGN KEY (fidbf_id, binary_id)
-        REFERENCES fidbf(fidbf_id, binary_id) ON DELETE RESTRICT
+        REFERENCES fidbf_binary_membership(fidbf_id, binary_id) ON DELETE RESTRICT
 );
 
 COMMENT ON TABLE function_record IS

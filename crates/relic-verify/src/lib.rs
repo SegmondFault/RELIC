@@ -887,81 +887,162 @@ fn admission_manifest(
     tx: &mut Transaction<'_>,
     row: &Row,
 ) -> Result<Option<FidbfIngestManifest>, postgres::Error> {
-    let binary_id: Uuid = row.get("binary_id");
-    let functions = tx.query(
-        "SELECT function_id, name, full_hash::text, specific_hash::text, file_offset,
-                virtual_address::text, size_bytes, section_name, symbol_name, mangled_name,
-                demangled_name, is_import, is_export, is_thunk
-           FROM catalogue.function_record WHERE binary_id = $1",
-        &[&binary_id],
-    )?;
-    let mut parsed = Vec::with_capacity(functions.len());
-    for function in &functions {
-        let (Ok(full_hash), Ok(specific_hash)) = (
-            FidHash::new(function.get::<_, String>(2)),
-            FidHash::new(function.get::<_, String>(3)),
-        ) else {
-            return Ok(None);
-        };
-        parsed.push(FunctionInput {
-            function_id: function.get(0),
-            name: function.get(1),
-            full_hash,
-            specific_hash,
-            file_offset: function.get(4),
-            virtual_address: function.get(5),
-            size_bytes: function.get(6),
-            section_name: function.get(7),
-            symbol_name: function.get(8),
-            mangled_name: function.get(9),
-            demangled_name: function.get(10),
-            is_import: function.get(11),
-            is_export: function.get(12),
-            is_thunk: function.get(13),
-        });
-    }
-    let (Some(content_sha256), Some(content_md5), Some(sha256), Some(md5)) = (
-        text(row, "content_sha256", |v| Sha256Hex::new(v).ok()),
-        text(row, "content_md5", |v| Md5Hex::new(v).ok()),
+    let fidbf_id: Uuid = row.get("fidbf_id");
+    let Some(mut functions) = admission_functions(tx, fidbf_id)? else {
+        return Ok(None);
+    };
+    let Some(AdmissionMembers {
+        binaries,
+        memberships,
+    }) = admission_members(tx, row, fidbf_id)?
+    else {
+        return Ok(None);
+    };
+    let (Some(sha256), Some(md5)) = (
         text(row, "fidbf_sha256", |v| Sha256Hex::new(v).ok()),
         text(row, "fidbf_md5", |v| Md5Hex::new(v).ok()),
     ) else {
         return Ok(None);
     };
+    let legacy = binaries.len() == 1 && memberships[0].domain_path.is_none();
+    if legacy {
+        for function in &mut functions {
+            function.binary_id = None;
+        }
+    }
     Ok(Some(FidbfIngestManifest {
         analyst_user_id: row.get("fidbf_analyst"),
         source: source_input(row),
         batch: BatchInput {
             batch_id: row.get("batch_id"),
         },
-        binary: BinaryInput {
-            binary_id,
-            content_sha256,
-            content_md5,
-            size_bytes: row.get("size_bytes"),
-            original_filename: row.get("original_filename"),
-            format: row.get("format"),
-            architecture: row.get("architecture"),
-            bit_width: row.get("bit_width"),
-            endianness: row.get("endianness"),
-            platform: row.get("platform"),
-            abi: row.get("abi"),
-            object_type: row.get("object_type"),
-            entry_point: row.get("entry_point"),
-            image_base: row.get("image_base"),
-            build_id: row.get("build_id"),
-            is_stripped: row.get("is_stripped"),
-            compiler: row.get("compiler"),
-            version: row.get("version"),
-        },
+        binary: legacy.then(|| binaries[0].clone()),
+        binaries: if legacy { Vec::new() } else { binaries },
+        memberships: if legacy { Vec::new() } else { memberships },
         fidbf: FidbfInput {
-            fidbf_id: row.get("fidbf_id"),
+            fidbf_id,
             storage_path: row.get("storage_path"),
             sha256,
             md5,
         },
-        functions: parsed,
+        functions,
     }))
+}
+
+fn admission_functions(
+    tx: &mut Transaction<'_>,
+    fidbf_id: Uuid,
+) -> Result<Option<Vec<FunctionInput>>, postgres::Error> {
+    let functions = tx.query(
+        "SELECT function_id, binary_id, name, full_hash::text, specific_hash::text, file_offset,
+                virtual_address::text, size_bytes, section_name, symbol_name, mangled_name,
+                demangled_name, is_import, is_export, is_thunk
+           FROM catalogue.function_record WHERE fidbf_id = $1",
+        &[&fidbf_id],
+    )?;
+    let mut parsed = Vec::with_capacity(functions.len());
+    for function in &functions {
+        let (Ok(full_hash), Ok(specific_hash)) = (
+            FidHash::new(function.get::<_, String>(3)),
+            FidHash::new(function.get::<_, String>(4)),
+        ) else {
+            return Ok(None);
+        };
+        parsed.push(FunctionInput {
+            function_id: function.get(0),
+            binary_id: Some(function.get(1)),
+            name: function.get(2),
+            full_hash,
+            specific_hash,
+            file_offset: function.get(5),
+            virtual_address: function.get(6),
+            size_bytes: function.get(7),
+            section_name: function.get(8),
+            symbol_name: function.get(9),
+            mangled_name: function.get(10),
+            demangled_name: function.get(11),
+            is_import: function.get(12),
+            is_export: function.get(13),
+            is_thunk: function.get(14),
+        });
+    }
+    Ok(Some(parsed))
+}
+
+fn admission_members(
+    tx: &mut Transaction<'_>,
+    admission: &Row,
+    fidbf_id: Uuid,
+) -> Result<Option<AdmissionMembers>, postgres::Error> {
+    let members = tx.query(
+        "SELECT m.binary_id, m.domain_path, m.ordinal,
+                b.content_sha256::text, b.content_md5::text, b.size_bytes,
+                b.original_filename, b.format, b.architecture, b.bit_width,
+                b.endianness, b.platform, b.abi, b.object_type,
+                b.entry_point::text, b.image_base::text, b.build_id,
+                b.is_stripped, b.compiler, b.version, b.batch_id, b.source_id
+           FROM catalogue.fidbf_binary_membership AS m
+           JOIN catalogue.binary_record AS b ON b.binary_id = m.binary_id
+          WHERE m.fidbf_id = $1 ORDER BY m.ordinal",
+        &[&fidbf_id],
+    )?;
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let mut binaries = Vec::with_capacity(members.len());
+    let mut memberships = Vec::with_capacity(members.len());
+    for member in &members {
+        if member.get::<_, Uuid>(20) != admission.get::<_, Uuid>("batch_id")
+            || member.get::<_, Uuid>(21) != admission.get::<_, Uuid>("source_id")
+        {
+            return Ok(None);
+        }
+        let Ok(content_sha256) = Sha256Hex::new(member.get::<_, String>(3)) else {
+            return Ok(None);
+        };
+        let content_md5 = match member.get::<_, Option<String>>(4) {
+            Some(value) => match Md5Hex::new(value) {
+                Ok(value) => Some(value),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        let binary_id = member.get(0);
+        binaries.push(BinaryInput {
+            binary_id,
+            content_sha256,
+            content_md5,
+            size_bytes: member.get(5),
+            original_filename: member.get(6),
+            format: member.get(7),
+            architecture: member.get(8),
+            bit_width: member.get(9),
+            endianness: member.get(10),
+            platform: member.get(11),
+            abi: member.get(12),
+            object_type: member.get(13),
+            entry_point: member.get(14),
+            image_base: member.get(15),
+            build_id: member.get(16),
+            is_stripped: member.get(17),
+            compiler: member.get(18),
+            version: member.get(19),
+        });
+        memberships.push(relic_ingest::FidbfBinaryMembershipInput {
+            binary_id,
+            domain_path: member.get(1),
+            ordinal: member.get(2),
+        });
+    }
+    Ok(Some(AdmissionMembers {
+        binaries,
+        memberships,
+    }))
+}
+
+struct AdmissionMembers {
+    binaries: Vec<BinaryInput>,
+    memberships: Vec<relic_ingest::FidbfBinaryMembershipInput>,
 }
 
 fn signature_hex(bytes: Vec<u8>) -> Option<SignatureHex> {

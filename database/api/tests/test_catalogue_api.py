@@ -95,6 +95,11 @@ def corpus(database) -> Corpus:
         " submitted_by_user_id, signature, source_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
         (fidbf_id, binary_id, SECRET_PATH + ".fidbf", _hex(32), _hex(16), analyst.user_id, sig, source_id),
     )
+    run(
+        "INSERT INTO catalogue.fidbf_binary_membership"
+        " (fidbf_id, binary_id, domain_path, ordinal) VALUES (%s, %s, '/catalogue-test', 0)",
+        (fidbf_id, binary_id),
+    )
     function_ids = [uuid.uuid4() for _ in range(3)]
     for index, function_id in enumerate(function_ids):
         run(
@@ -240,6 +245,17 @@ def test_link_tables_are_listed(client, corpus, headers):
     responses = client.get(f"/v1/flag-responses?flag_id={corpus.flag_id}", headers=headers).json()
     assert [row["flag_response_id"] for row in responses] == [str(corpus.flag_response_id)]
     assert responses[0]["analyst_id"] == str(corpus.analyst.user_id)
+    members = client.get(
+        f"/v1/fidbf/{corpus.fidbf_id}/memberships", headers=headers
+    ).json()
+    assert members == [
+        {
+            "fidbf_id": str(corpus.fidbf_id),
+            "binary_id": str(corpus.binary_id),
+            "domain_path": "/catalogue-test",
+            "ordinal": 0,
+        }
+    ]
 
 
 def test_reads_require_login(client, corpus):

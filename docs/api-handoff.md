@@ -127,9 +127,17 @@ followed by ordinary revocation of the superseded one.
 
 ## Atomic admission
 
-One FIDBF admission is one atomic unit:
+One FIDBF admission is one atomic unit. A FIDBF may represent one binary
+(legacy manifest v1) or an ordered aggregate of binaries (manifest v2):
 
-`Source + Batch + Binary + FIDBF + Functions + Integrity entry`
+`Source + Batch + Binaries + FIDBF + Binary membership + Functions + Integrity entry`
+
+Aggregate manifests carry `binaries[]` and `memberships[]`. Membership ordinal
+is contiguous from zero, `domain_path` identifies the corresponding Ghidra
+program, and every function names the member `binary_id` it belongs to. RELIC
+preserves `fidbf.binary_id` only as a nullable compatibility pointer to the
+first member; `catalogue.fidbf_binary_membership` is authoritative. Legacy v1
+canonical bytes remain unchanged so existing signed manifests still verify.
 
 The required sequence is:
 

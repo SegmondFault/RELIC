@@ -1,0 +1,56 @@
+{
+  "analyst_user_id": "00000000-0000-0000-0000-000000000001",
+  "source": {
+    "source_id": "00000000-0000-0000-0000-000000000002",
+    "name": "example aggregate source",
+    "source_type": "FIDBF",
+    "reference": null,
+    "snapshot_version": "1.0",
+    "retrieved_at": "2026-11-29T12:00:00Z",
+    "is_ecological": false
+  },
+  "batch": { "batch_id": "00000000-0000-0000-0000-000000000003" },
+  "binaries": [
+    {
+      "binary_id": "00000000-0000-0000-0000-000000000004",
+      "content_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "content_md5": null,
+      "size_bytes": null,
+      "original_filename": "first.o"
+    },
+    {
+      "binary_id": "00000000-0000-0000-0000-000000000005",
+      "content_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "content_md5": null,
+      "size_bytes": null,
+      "original_filename": "second.o"
+    }
+  ],
+  "memberships": [
+    {
+      "binary_id": "00000000-0000-0000-0000-000000000004",
+      "domain_path": "/0001-first.o",
+      "ordinal": 0
+    },
+    {
+      "binary_id": "00000000-0000-0000-0000-000000000005",
+      "domain_path": "/0002-second.o",
+      "ordinal": 1
+    }
+  ],
+  "fidbf": {
+    "fidbf_id": "00000000-0000-0000-0000-000000000006",
+    "storage_path": "objects/example-aggregate.fidbf",
+    "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "md5": "44444444444444444444444444444444"
+  },
+  "functions": [
+    {
+      "function_id": "00000000-0000-0000-0000-000000000007",
+      "binary_id": "00000000-0000-0000-0000-000000000004",
+      "name": "example_function",
+      "full_hash": "0123456789abcdef",
+      "specific_hash": "fedcba9876543210"
+    }
+  ]
+}

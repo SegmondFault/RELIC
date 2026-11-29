@@ -259,8 +259,8 @@ class Binary(BaseModel):
     batch_id: UUID
     source_id: UUID
     content_sha256: str
-    content_md5: str
-    size_bytes: int
+    content_md5: str | None
+    size_bytes: int | None
     original_filename: str | None
     format: str | None
     architecture: str | None
@@ -301,10 +301,11 @@ class Function(BaseModel):
 
 
 class Fidbf(BaseModel):
-    """FIDBF metadata. The object itself is not served yet."""
+    """FIDBF metadata. ``binary_id`` is only the legacy first-member pointer."""
 
     fidbf_id: UUID
-    binary_id: UUID
+    binary_id: UUID | None
+    member_count: int = 1
     source_id: UUID
     sha256: str
     md5: str
@@ -312,6 +313,13 @@ class Fidbf(BaseModel):
     submitted_by_user_id: UUID
     signature: Signature
     revoked: bool
+
+
+class FidbfBinaryMembership(BaseModel):
+    fidbf_id: UUID
+    binary_id: UUID
+    domain_path: str | None
+    ordinal: int
 
 
 class Bsim(BaseModel):
@@ -848,6 +856,16 @@ class _FidbfPart(BaseModel):
     md5: Md5Hex
 
 
+class _BinaryPart(BaseModel):
+    binary_id: UUID
+
+
+class _FidbfMembershipPart(BaseModel):
+    binary_id: UUID
+    domain_path: str | None = None
+    ordinal: int = Field(ge=0)
+
+
 class _SourcePart(BaseModel):
     source_type: str
 
@@ -861,8 +879,27 @@ class FidbfManifest(BaseModel):
     model_config = ConfigDict(extra="allow")
     analyst_user_id: UUID
     source: _SourcePart
+    binary: _BinaryPart | None = None
+    binaries: list[_BinaryPart] = Field(default_factory=list)
+    memberships: list[_FidbfMembershipPart] = Field(default_factory=list)
     fidbf: _FidbfPart
     analyst_signatures: dict[str, HexSignature]
+
+    @model_validator(mode="after")
+    def _one_binary_shape(self) -> "FidbfManifest":
+        legacy = self.binary is not None
+        aggregate = bool(self.binaries or self.memberships)
+        if legacy == aggregate:
+            raise ValueError("supply either binary or aggregate binaries/memberships")
+        if aggregate:
+            binary_ids = [binary.binary_id for binary in self.binaries]
+            member_ids = [member.binary_id for member in self.memberships]
+            ordinals = [member.ordinal for member in self.memberships]
+            if len(binary_ids) != len(set(binary_ids)) or set(binary_ids) != set(member_ids):
+                raise ValueError("aggregate membership must name every binary exactly once")
+            if sorted(ordinals) != list(range(len(ordinals))):
+                raise ValueError("aggregate membership ordinals must be contiguous from zero")
+        return self
 
 
 class FunctionLinkIn(_Request):

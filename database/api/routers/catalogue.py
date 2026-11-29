@@ -42,6 +42,7 @@ from ..schemas import (
     ClassificationDetail,
     ClassificationTarget,
     Fidbf,
+    FidbfBinaryMembership,
     Flag,
     FlagResponse,
     Function,
@@ -259,6 +260,8 @@ FIDBF = _Resource(
     name="FIDBF object",
     columns=f"""t.fidbf_id, t.binary_id, t.source_id, t.sha256, t.md5, t.created_at,
         t.submitted_by_user_id, encode(t.signature, 'hex') AS signature,
+        (SELECT count(*)::integer FROM catalogue.fidbf_binary_membership AS m
+          WHERE m.fidbf_id = t.fidbf_id) AS member_count,
         {_revoked('fidbf', 'fidbf_id')}""",
 )
 
@@ -487,17 +490,44 @@ async def list_fidbf(
     after: UUID | None = None,
     limit: Limit = 100,
 ):
-    filters = [
-        _Filter("binary_id", binary_id),
-        _Filter("source_id", source_id),
-        _Filter("sha256", sha256),
-    ]
-    return await _list(conn, FIDBF, after=after, limit=limit, filters=filters)
+    filters = [_Filter("source_id", source_id), _Filter("sha256", sha256)]
+    extra = None
+    if binary_id is not None:
+        extra = (
+            "EXISTS (SELECT 1 FROM catalogue.fidbf_binary_membership AS m "
+            "WHERE m.fidbf_id = t.fidbf_id AND m.binary_id = %s)",
+            (binary_id,),
+        )
+    return await _list(
+        conn,
+        FIDBF,
+        after=after,
+        limit=limit,
+        filters=filters,
+        extra=extra,
+    )
 
 
 @router.get("/fidbf/{fidbf_id}", response_model=Fidbf)
 async def get_fidbf(fidbf_id: UUID, conn: ConnDep):
     return await _get(conn, FIDBF, fidbf_id)
+
+
+@router.get(
+    "/fidbf/{fidbf_id}/memberships",
+    response_model=list[FidbfBinaryMembership],
+)
+async def get_fidbf_memberships(fidbf_id: UUID, conn: ConnDep):
+    rows = await conn.execute(
+        """SELECT fidbf_id, binary_id, domain_path, ordinal
+             FROM catalogue.fidbf_binary_membership
+            WHERE fidbf_id = %s ORDER BY ordinal""",
+        (fidbf_id,),
+    )
+    memberships = await rows.fetchall()
+    if not memberships:
+        await _get(conn, FIDBF, fidbf_id)
+    return memberships
 
 
 _CANONICAL_STORAGE = re.compile(r"[0-9a-f]{2}/([0-9a-f]{64})\.fidbf")

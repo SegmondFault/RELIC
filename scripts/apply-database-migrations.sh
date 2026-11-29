@@ -19,6 +19,7 @@ key_auth_migration="$relic_dir/database/migrations/008-key-auth-registration-and
 integrity_order_migration="$relic_dir/database/migrations/009-integrity-id-follows-chain.sql"
 bsim_vector_migration="$relic_dir/database/migrations/010-bsim-sparse-vectors.sql"
 bsim_worker_access_migration="$relic_dir/database/migrations/011-bsim-index-worker-access.sql"
+aggregate_fidbf_migration="$relic_dir/database/migrations/012-aggregate-fidbf-membership.sql"
 
 for migration_file in \
     "$mmr_migration" \
@@ -30,7 +31,8 @@ for migration_file in \
     "$key_auth_migration" \
     "$integrity_order_migration" \
     "$bsim_vector_migration" \
-    "$bsim_worker_access_migration"; do
+    "$bsim_worker_access_migration" \
+    "$aggregate_fidbf_migration"; do
     if [[ ! -f "$migration_file" ]]; then
         echo "Migration file not found: $migration_file" >&2
         exit 1
@@ -248,4 +250,30 @@ else
         -f "$bsim_worker_access_migration"
 
     echo "Installed least-privilege BSim index worker access."
+fi
+
+aggregate_fidbf_installed="$(
+    runuser -u postgres -- psql --no-psqlrc -X -d "$database_name" -Atqc \
+        "SELECT CASE WHEN
+            to_regclass('catalogue.fidbf_binary_membership') IS NOT NULL
+            AND EXISTS (
+                SELECT 1
+                  FROM information_schema.columns
+                 WHERE table_schema = 'catalogue'
+                   AND table_name = 'fidbf'
+                   AND column_name = 'binary_id'
+                   AND is_nullable = 'YES'
+            )
+        THEN 1 ELSE 0 END"
+)"
+
+if [[ "$aggregate_fidbf_installed" == "1" ]]; then
+    echo "Aggregate FIDBF binary membership is already installed."
+else
+    runuser -u postgres -- psql --no-psqlrc -X \
+        -v ON_ERROR_STOP=1 \
+        -d "$database_name" \
+        -f "$aggregate_fidbf_migration"
+
+    echo "Installed aggregate FIDBF binary membership and migrated compatibility links."
 fi
