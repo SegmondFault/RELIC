@@ -56,6 +56,7 @@ COMMENT ON COLUMN binary_record.size_bytes IS
 GRANT SELECT ON fidbf_binary_membership TO relic_worker;
 GRANT INSERT ON fidbf_binary_membership TO relic_worker;
 GRANT SELECT ON fidbf_binary_membership TO relic_auditor;
+REVOKE UPDATE, DELETE ON fidbf_binary_membership FROM relic_app;
 
 RESET ROLE;
 

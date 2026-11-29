@@ -1478,6 +1478,7 @@ REVOKE UPDATE ON
     batch,
     binary_record,
     fidbf,
+    fidbf_binary_membership,
     function_record,
     bsim,
     function_bsim,
