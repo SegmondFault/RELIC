@@ -131,6 +131,35 @@ PostgreSQL: it connects through the local Unix socket only. It detects; it does 
 response to a failure is to revoke the forged row or account and investigate.
 Locally: `scripts/local-dev.sh verify`.
 
+## BSim bundle boundary
+
+A BSim object is a signed JSON document that names a `.tar.zst` signature
+bundle. The raw bundle is uploaded separately:
+
+`PUT /v1/bsim-objects/{sha256}` stages the bytes; `POST /v1/bsim` stages the
+signed object and its optional Function links. The API verifies the upload
+digest and the signed canonical storage path. `relic-admit` verifies the
+archive size, SHA-256 and MD5, moves it to `RELIC_BSIM_ROOT` at
+`bsim/sha256/<first two>/<sha256>.tar.zst`, and admits the BSim and integrity
+rows atomically. The API serves admitted archives read-only from the same
+root at `GET /v1/bsim/{bsim_id}/download`.
+
+The BSim object may have zero Function links when the bundle describes a
+whole executable/signature set. Individual signatures can be mapped to RELIC
+Functions later through `bsim_signature_function`.
+
+## BSim vector indexer
+
+`relic-index-bsim` is a one-shot worker. It reads an admitted bundle, verifies
+its content manifest and Ghidra weights, parses every signature, and writes
+the derived `bsim_vector`, `bsim_vector_feature`, `bsim_signature` and
+`bsim_index_state` rows. It is owner-run for the POC and writes only derived
+data; it never appends to the integrity chain.
+
+The index is rebuildable from the signed bundle. `--dry-run` validates one
+bundle without writing; `--all` and `--limit` support staged corpus imports;
+`--reindex` replaces the derived signatures for one bundle.
+
 ## Object worker
 
 `relic-object-worker` calculates or independently verifies content digests at

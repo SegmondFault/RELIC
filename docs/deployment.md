@@ -5,6 +5,7 @@ internet ──443──▶ Caddy ──internal network──▶ API ──Unix
                                                │  ▲                ▲
                           writes /var/lib/relic/staging            │ Unix socket, peer auth
                           reads  /srv/relic-objects (read-only)    │
+                          reads  /srv/relic-data (read-only)       │
                                                                    │
               relic-admit, relic-checkpoint-mmr, relic-verify, ────┘
               relic-ingest-fidbf, relic-chain-bsim (host)
@@ -77,6 +78,8 @@ ALTER ROLE relic_app LOGIN PASSWORD '<long random password>';
 RELIC_HOST=<public host name>
 RELIC_DATABASE_URL=postgresql://relic_app:<password>@/relic?host=/var/run/postgresql
 RELIC_JWT_SECRET=<at least 32 random characters>
+# Optional: the API reads BSim archives from this path for downloads.
+# RELIC_BSIM_ROOT=/srv/relic-data
 ```
 
 URL-encode the password if it contains `@`, `/`, `:` or `%`. If the socket is
@@ -271,9 +274,12 @@ remain an open decision in
 
 ## 5. Object storage and `relic-admit`
 
-The API stages uploaded FIDBF objects in `/var/lib/relic/staging` (its only
-writable mount) and serves admitted ones from `/srv/relic-objects` (mounted
-read-only). `relic-admit` reads the staging directory and writes the store.
+The API stages uploaded FIDBF objects and BSim bundles in
+`/var/lib/relic/staging` (its only writable mount), serves admitted FIDBF
+objects from `/srv/relic-objects`, and serves admitted BSim archives from
+`/srv/relic-data` (both mounted read-only). `relic-admit` reads the staging
+directory and writes both stores. The BSim `.tar.zst` archives remain on disk;
+PostgreSQL stores the signed BSim object and the derived vector index.
 **Give staging a filesystem of its own.** The API caps staging at 4 GiB,
 but a compromised API ignores its own cap; on a separate, fixed-size
 filesystem it can fill only that, never the disk PostgreSQL writes to. A
@@ -296,13 +302,14 @@ worker's group, so the worker can read and remove what it staged:
 ```bash
 sudo chown 10001:ns /var/lib/relic/staging && sudo chmod 2770 /var/lib/relic/staging  # setgid: files get group ns
 sudo install -d -o ns -g ns -m 0755 /srv/relic-objects          # the API only reads it
+sudo install -d -o ns -g ns -m 0755 /srv/relic-data             # BSim/provenance bundles; admission writes
 ```
 
 (With a dedicated worker user, use its group and owner instead of `ns`.) If
-either directory lives elsewhere, set `RELIC_STAGING_DIR` and
-`RELIC_FIDBF_ROOT` for `docker compose`; the container always sees them at
-these paths. The backup (`RELIC_FIDBF_ROOT` there too) covers the store; the
-staging area holds only uploads not yet admitted.
+any directory lives elsewhere, set `RELIC_STAGING_DIR`, `RELIC_FIDBF_ROOT`
+and `RELIC_BSIM_ROOT` for `docker compose`; the container always sees them at
+these paths. The backup (`RELIC_FIDBF_ROOT` and `RELIC_PROVENANCE_ROOT` there
+too) covers both stores; the staging area holds only uploads not yet admitted.
 
 `relic-admit` runs as a service. `/etc/relic/admit.env` (mode 0600, owner
 `ns`):
@@ -311,6 +318,8 @@ staging area holds only uploads not yet admitted.
 RELIC_DATABASE_URL=host=/var/run/postgresql dbname=relic user=relic_worker
 RELIC_INTEGRITY_SYSTEM_USER_ID=<integrity system account>
 RELIC_INTEGRITY_KEY=/var/lib/relic/keys/integrity_ed25519
+RELIC_BSIM_ROOT=/srv/relic-data
+RELIC_MAX_BSIM_BUNDLE_BYTES=268435456
 ```
 
 `/etc/systemd/system/relic-admit.service`:
@@ -327,7 +336,7 @@ ExecStart=/srv/relic/target/release/relic-admit --poll-seconds 5
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/relic/staging /srv/relic-objects
+ReadWritePaths=/var/lib/relic/staging /srv/relic-objects /srv/relic-data
 PrivateTmp=true
 
 [Install]
@@ -346,12 +355,13 @@ Upload and download limits (the API's `.env`; defaults shown):
 
 | Setting | Default | Effect |
 |---|---|---|
-| `RELIC_MAX_OBJECT_BYTES` | 64 MiB | one upload; Caddy enforces the same |
+| `RELIC_MAX_OBJECT_BYTES` | 64 MiB | one FIDBF upload |
+| `RELIC_MAX_BSIM_BUNDLE_BYTES` | 256 MiB | one BSim bundle upload; Caddy allows up to 256 MiB on `/v1/bsim-objects/*` |
 | `RELIC_MAX_STAGING_BYTES` | 4 GiB | all staged uploads, the incoming one included (`507`) |
 | `RELIC_MAX_UPLOADS_PER_ANALYST` | 2 | uploads in progress per Analyst (`429`) |
 | `RELIC_MAX_UPLOADS_TOTAL` | 8 | uploads in progress overall (`503`) |
 | `RELIC_UPLOAD_BYTES_PER_ANALYST_PER_DAY` | 1 GiB | bytes one Analyst may upload in 24 h (`429`) |
-| `RELIC_DOWNLOAD_RATE_LIMIT_PER_HOUR` | 120 | FIDBF downloads per account (`429`) |
+| `RELIC_DOWNLOAD_RATE_LIMIT_PER_HOUR` | 120 | FIDBF and BSim downloads per account (`429`) |
 
 Caddy drops a client that takes more than 10 s to send its headers or more
 than `RELIC_READ_BODY_TIMEOUT` (default 5 minutes, set for `docker compose`)
