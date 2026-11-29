@@ -18,6 +18,7 @@ behavioural_composition_migration="$relic_dir/database/migrations/007-behavioura
 key_auth_migration="$relic_dir/database/migrations/008-key-auth-registration-and-rbac.sql"
 integrity_order_migration="$relic_dir/database/migrations/009-integrity-id-follows-chain.sql"
 bsim_vector_migration="$relic_dir/database/migrations/010-bsim-sparse-vectors.sql"
+bsim_worker_access_migration="$relic_dir/database/migrations/011-bsim-index-worker-access.sql"
 
 for migration_file in \
     "$mmr_migration" \
@@ -28,7 +29,8 @@ for migration_file in \
     "$behavioural_composition_migration" \
     "$key_auth_migration" \
     "$integrity_order_migration" \
-    "$bsim_vector_migration"; do
+    "$bsim_vector_migration" \
+    "$bsim_worker_access_migration"; do
     if [[ ! -f "$migration_file" ]]; then
         echo "Migration file not found: $migration_file" >&2
         exit 1
@@ -221,4 +223,29 @@ else
         -f "$bsim_vector_migration"
 
     echo "Installed BSim sparse vectors, signatures and cosine search functions."
+fi
+
+bsim_worker_access_installed="$(
+    runuser -u postgres -- psql --no-psqlrc -X -d "$database_name" -Atqc \
+        "SELECT CASE WHEN
+            has_table_privilege('relic_worker', 'catalogue.bsim_weight_scheme', 'INSERT')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_idf_lookup', 'INSERT')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_vector', 'INSERT')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_vector_feature', 'INSERT')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_signature', 'INSERT')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_signature', 'DELETE')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_index_state', 'INSERT')
+            AND has_table_privilege('relic_worker', 'catalogue.bsim_index_state', 'UPDATE')
+        THEN 1 ELSE 0 END"
+)"
+
+if [[ "$bsim_worker_access_installed" == "1" ]]; then
+    echo "BSim index worker access is already installed."
+else
+    runuser -u postgres -- psql --no-psqlrc -X \
+        -v ON_ERROR_STOP=1 \
+        -d "$database_name" \
+        -f "$bsim_worker_access_migration"
+
+    echo "Installed least-privilege BSim index worker access."
 fi
