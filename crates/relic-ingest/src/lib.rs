@@ -511,76 +511,7 @@ fn validate_manifest(manifest: &FidbfIngestManifest) -> Result<(), IngestError> 
     }
 
     if aggregate {
-        use std::collections::HashSet;
-        if manifest.memberships.len() != binaries.len() {
-            return Err(IngestError::Validation(
-                "aggregate memberships must cover every binary exactly once".into(),
-            ));
-        }
-        let binary_ids = binaries
-            .iter()
-            .map(|binary| binary.binary_id)
-            .collect::<HashSet<_>>();
-        if binary_ids.len() != binaries.len() {
-            return Err(IngestError::Validation(
-                "binary IDs must be distinct".into(),
-            ));
-        }
-        let membership_ids = manifest
-            .memberships
-            .iter()
-            .map(|member| member.binary_id)
-            .collect::<HashSet<_>>();
-        let ordinals = manifest
-            .memberships
-            .iter()
-            .map(|member| member.ordinal)
-            .collect::<HashSet<_>>();
-        if membership_ids != binary_ids || ordinals.len() != manifest.memberships.len() {
-            return Err(IngestError::Validation(
-                "aggregate membership IDs and ordinals must be distinct and match binaries".into(),
-            ));
-        }
-        let mut ordered_ordinals = ordinals.iter().copied().collect::<Vec<_>>();
-        ordered_ordinals.sort_unstable();
-        if manifest.memberships.iter().any(|member| member.ordinal < 0)
-            || ordered_ordinals != (0..manifest.memberships.len() as i32).collect::<Vec<_>>()
-        {
-            return Err(IngestError::Validation(
-                "aggregate membership ordinals must be contiguous from zero".into(),
-            ));
-        }
-        let domain_paths = manifest
-            .memberships
-            .iter()
-            .filter_map(|member| member.domain_path.as_deref())
-            .collect::<HashSet<_>>();
-        if domain_paths.len()
-            != manifest
-                .memberships
-                .iter()
-                .filter(|member| member.domain_path.is_some())
-                .count()
-            || manifest.memberships.iter().any(|member| {
-                member
-                    .domain_path
-                    .as_deref()
-                    .is_some_and(|path| path.trim().is_empty())
-            })
-        {
-            return Err(IngestError::Validation(
-                "non-null aggregate domain paths must be non-empty and distinct".into(),
-            ));
-        }
-        if manifest.functions.iter().any(|function| {
-            function
-                .binary_id
-                .is_none_or(|binary_id| !binary_ids.contains(&binary_id))
-        }) {
-            return Err(IngestError::Validation(
-                "every aggregate function must name a member binary".into(),
-            ));
-        }
+        validate_aggregate_membership(manifest, &binaries)?;
     } else if manifest.functions.iter().any(|function| {
         function
             .binary_id
@@ -595,6 +526,86 @@ fn validate_manifest(manifest: &FidbfIngestManifest) -> Result<(), IngestError> 
             "function.virtual_address",
             function.virtual_address.as_deref(),
         )?;
+    }
+    Ok(())
+}
+
+fn validate_aggregate_membership(
+    manifest: &FidbfIngestManifest,
+    binaries: &[&BinaryInput],
+) -> Result<(), IngestError> {
+    use std::collections::HashSet;
+
+    if manifest.memberships.len() != binaries.len() {
+        return Err(IngestError::Validation(
+            "aggregate memberships must cover every binary exactly once".into(),
+        ));
+    }
+    let binary_ids = binaries
+        .iter()
+        .map(|binary| binary.binary_id)
+        .collect::<HashSet<_>>();
+    if binary_ids.len() != binaries.len() {
+        return Err(IngestError::Validation(
+            "binary IDs must be distinct".into(),
+        ));
+    }
+    let membership_ids = manifest
+        .memberships
+        .iter()
+        .map(|member| member.binary_id)
+        .collect::<HashSet<_>>();
+    let ordinals = manifest
+        .memberships
+        .iter()
+        .map(|member| member.ordinal)
+        .collect::<HashSet<_>>();
+    if membership_ids != binary_ids || ordinals.len() != manifest.memberships.len() {
+        return Err(IngestError::Validation(
+            "aggregate membership IDs and ordinals must be distinct and match binaries".into(),
+        ));
+    }
+    let mut ordered_ordinals = ordinals.iter().copied().collect::<Vec<_>>();
+    ordered_ordinals.sort_unstable();
+    if ordered_ordinals
+        .iter()
+        .enumerate()
+        .any(|(index, ordinal)| usize::try_from(*ordinal).ok() != Some(index))
+    {
+        return Err(IngestError::Validation(
+            "aggregate membership ordinals must be contiguous from zero".into(),
+        ));
+    }
+    let domain_paths = manifest
+        .memberships
+        .iter()
+        .filter_map(|member| member.domain_path.as_deref())
+        .collect::<HashSet<_>>();
+    if domain_paths.len()
+        != manifest
+            .memberships
+            .iter()
+            .filter(|member| member.domain_path.is_some())
+            .count()
+        || manifest.memberships.iter().any(|member| {
+            member
+                .domain_path
+                .as_deref()
+                .is_some_and(|path| path.trim().is_empty())
+        })
+    {
+        return Err(IngestError::Validation(
+            "non-null aggregate domain paths must be non-empty and distinct".into(),
+        ));
+    }
+    if manifest.functions.iter().any(|function| {
+        function
+            .binary_id
+            .is_none_or(|binary_id| !binary_ids.contains(&binary_id))
+    }) {
+        return Err(IngestError::Validation(
+            "every aggregate function must name a member binary".into(),
+        ));
     }
     Ok(())
 }

@@ -888,6 +888,51 @@ fn admission_manifest(
     row: &Row,
 ) -> Result<Option<FidbfIngestManifest>, postgres::Error> {
     let fidbf_id: Uuid = row.get("fidbf_id");
+    let Some(mut functions) = admission_functions(tx, fidbf_id)? else {
+        return Ok(None);
+    };
+    let Some(AdmissionMembers {
+        binaries,
+        memberships,
+    }) = admission_members(tx, row, fidbf_id)?
+    else {
+        return Ok(None);
+    };
+    let (Some(sha256), Some(md5)) = (
+        text(row, "fidbf_sha256", |v| Sha256Hex::new(v).ok()),
+        text(row, "fidbf_md5", |v| Md5Hex::new(v).ok()),
+    ) else {
+        return Ok(None);
+    };
+    let legacy = binaries.len() == 1 && memberships[0].domain_path.is_none();
+    if legacy {
+        for function in &mut functions {
+            function.binary_id = None;
+        }
+    }
+    Ok(Some(FidbfIngestManifest {
+        analyst_user_id: row.get("fidbf_analyst"),
+        source: source_input(row),
+        batch: BatchInput {
+            batch_id: row.get("batch_id"),
+        },
+        binary: legacy.then(|| binaries[0].clone()),
+        binaries: if legacy { Vec::new() } else { binaries },
+        memberships: if legacy { Vec::new() } else { memberships },
+        fidbf: FidbfInput {
+            fidbf_id,
+            storage_path: row.get("storage_path"),
+            sha256,
+            md5,
+        },
+        functions,
+    }))
+}
+
+fn admission_functions(
+    tx: &mut Transaction<'_>,
+    fidbf_id: Uuid,
+) -> Result<Option<Vec<FunctionInput>>, postgres::Error> {
     let functions = tx.query(
         "SELECT function_id, binary_id, name, full_hash::text, specific_hash::text, file_offset,
                 virtual_address::text, size_bytes, section_name, symbol_name, mangled_name,
@@ -921,6 +966,14 @@ fn admission_manifest(
             is_thunk: function.get(14),
         });
     }
+    Ok(Some(parsed))
+}
+
+fn admission_members(
+    tx: &mut Transaction<'_>,
+    admission: &Row,
+    fidbf_id: Uuid,
+) -> Result<Option<AdmissionMembers>, postgres::Error> {
     let members = tx.query(
         "SELECT m.binary_id, m.domain_path, m.ordinal,
                 b.content_sha256::text, b.content_md5::text, b.size_bytes,
@@ -939,8 +992,8 @@ fn admission_manifest(
     let mut binaries = Vec::with_capacity(members.len());
     let mut memberships = Vec::with_capacity(members.len());
     for member in &members {
-        if member.get::<_, Uuid>(20) != row.get::<_, Uuid>("batch_id")
-            || member.get::<_, Uuid>(21) != row.get::<_, Uuid>("source_id")
+        if member.get::<_, Uuid>(20) != admission.get::<_, Uuid>("batch_id")
+            || member.get::<_, Uuid>(21) != admission.get::<_, Uuid>("source_id")
         {
             return Ok(None);
         }
@@ -981,35 +1034,15 @@ fn admission_manifest(
             ordinal: member.get(2),
         });
     }
-    let (Some(sha256), Some(md5)) = (
-        text(row, "fidbf_sha256", |v| Sha256Hex::new(v).ok()),
-        text(row, "fidbf_md5", |v| Md5Hex::new(v).ok()),
-    ) else {
-        return Ok(None);
-    };
-    let legacy = binaries.len() == 1 && memberships[0].domain_path.is_none();
-    if legacy {
-        for function in &mut parsed {
-            function.binary_id = None;
-        }
-    }
-    Ok(Some(FidbfIngestManifest {
-        analyst_user_id: row.get("fidbf_analyst"),
-        source: source_input(row),
-        batch: BatchInput {
-            batch_id: row.get("batch_id"),
-        },
-        binary: legacy.then(|| binaries[0].clone()),
-        binaries: if legacy { Vec::new() } else { binaries },
-        memberships: if legacy { Vec::new() } else { memberships },
-        fidbf: FidbfInput {
-            fidbf_id,
-            storage_path: row.get("storage_path"),
-            sha256,
-            md5,
-        },
-        functions: parsed,
+    Ok(Some(AdmissionMembers {
+        binaries,
+        memberships,
     }))
+}
+
+struct AdmissionMembers {
+    binaries: Vec<BinaryInput>,
+    memberships: Vec<relic_ingest::FidbfBinaryMembershipInput>,
 }
 
 fn signature_hex(bytes: Vec<u8>) -> Option<SignatureHex> {
