@@ -27,7 +27,10 @@ const SOURCE_RECORD_DOMAIN: &[u8] = b"RELIC:source-record:v1";
 const BINARY_RECORD_DOMAIN: &[u8] = b"RELIC:binary-record:v1";
 const FUNCTION_RECORD_DOMAIN: &[u8] = b"RELIC:function-record:v1";
 const BATCH_MANIFEST_DOMAIN: &[u8] = b"RELIC:batch-manifest:v1";
+const BATCH_MANIFEST_V2_DOMAIN: &[u8] = b"RELIC:batch-manifest:v2";
 const FIDBF_RECORD_DOMAIN: &[u8] = b"RELIC:fidbf-record:v1";
+const FIDBF_RECORD_V2_DOMAIN: &[u8] = b"RELIC:fidbf-record:v2";
+const FIDBF_MEMBERSHIP_DOMAIN: &[u8] = b"RELIC:fidbf-binary-membership:v1";
 const ADMISSION_RECORD_DOMAIN: &[u8] = b"RELIC:fidbf-admission:v1";
 
 /// Complete analyst-supplied input for one FIDBF admission.
@@ -36,7 +39,15 @@ pub struct FidbfIngestManifest {
     pub analyst_user_id: Uuid,
     pub source: SourceInput,
     pub batch: BatchInput,
-    pub binary: BinaryInput,
+    /// Legacy single-Binary form.  It remains canonical v1 when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<BinaryInput>,
+    /// Aggregate form.  Exactly one of `binary` or `binaries` is supplied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binaries: Vec<BinaryInput>,
+    /// Ordered FID program membership for the aggregate form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memberships: Vec<FidbfBinaryMembershipInput>,
     pub fidbf: FidbfInput,
     pub functions: Vec<FunctionInput>,
 }
@@ -141,8 +152,8 @@ pub struct BatchInput {
 pub struct BinaryInput {
     pub binary_id: Uuid,
     pub content_sha256: Sha256Hex,
-    pub content_md5: Md5Hex,
-    pub size_bytes: i64,
+    pub content_md5: Option<Md5Hex>,
+    pub size_bytes: Option<i64>,
     pub original_filename: Option<String>,
     pub format: Option<String>,
     pub architecture: Option<String>,
@@ -170,8 +181,18 @@ pub struct FidbfInput {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FidbfBinaryMembershipInput {
+    pub binary_id: Uuid,
+    pub domain_path: Option<String>,
+    pub ordinal: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FunctionInput {
     pub function_id: Uuid,
+    /// Required for aggregate FIDBFs; omitted by legacy single-Binary manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_id: Option<Uuid>,
     pub name: Option<String>,
     pub full_hash: FidHash,
     pub specific_hash: FidHash,
@@ -196,6 +217,7 @@ pub struct IngestResult {
     pub source_id: Uuid,
     pub batch_id: Uuid,
     pub binary_id: Uuid,
+    pub binary_ids: Vec<Uuid>,
     pub fidbf_id: Uuid,
     pub function_count: usize,
     pub integrity_id: i64,
@@ -347,10 +369,12 @@ pub fn admit_fidbf(
         integrity_signer,
     )?;
 
+    let binary_ids = ordered_binary_ids(manifest);
     Ok(IngestResult {
         source_id: manifest.source.source_id,
         batch_id: manifest.batch.batch_id,
-        binary_id: manifest.binary.binary_id,
+        binary_id: binary_ids[0],
+        binary_ids,
         fidbf_id: manifest.fidbf.fidbf_id,
         function_count: manifest.functions.len(),
         integrity_id,
@@ -450,7 +474,28 @@ fn validate_manifest(manifest: &FidbfIngestManifest) -> Result<(), IngestError> 
             "the first ingestion adapter accepts source_type FIDBF only".into(),
         ));
     }
-    if manifest.binary.size_bytes < 0
+    let legacy = manifest.binary.is_some();
+    let aggregate = !manifest.binaries.is_empty();
+    if legacy == aggregate {
+        return Err(IngestError::Validation(
+            "supply exactly one of binary or binaries".into(),
+        ));
+    }
+    if legacy && !manifest.memberships.is_empty() {
+        return Err(IngestError::Validation(
+            "legacy binary manifests cannot include memberships".into(),
+        ));
+    }
+
+    let binaries = effective_binaries(manifest);
+    if legacy && (binaries[0].content_md5.is_none() || binaries[0].size_bytes.is_none()) {
+        return Err(IngestError::Validation(
+            "legacy binary manifests require content_md5 and size_bytes".into(),
+        ));
+    }
+    if binaries
+        .iter()
+        .any(|binary| binary.size_bytes.is_some_and(|value| value < 0))
         || manifest.functions.iter().any(|function| {
             function.file_offset.is_some_and(|value| value < 0)
                 || function.size_bytes.is_some_and(|value| value < 0)
@@ -460,8 +505,91 @@ fn validate_manifest(manifest: &FidbfIngestManifest) -> Result<(), IngestError> 
             "byte sizes and offsets must not be negative".into(),
         ));
     }
-    validate_decimal("binary.entry_point", manifest.binary.entry_point.as_deref())?;
-    validate_decimal("binary.image_base", manifest.binary.image_base.as_deref())?;
+    for binary in &binaries {
+        validate_decimal("binary.entry_point", binary.entry_point.as_deref())?;
+        validate_decimal("binary.image_base", binary.image_base.as_deref())?;
+    }
+
+    if aggregate {
+        use std::collections::HashSet;
+        if manifest.memberships.len() != binaries.len() {
+            return Err(IngestError::Validation(
+                "aggregate memberships must cover every binary exactly once".into(),
+            ));
+        }
+        let binary_ids = binaries
+            .iter()
+            .map(|binary| binary.binary_id)
+            .collect::<HashSet<_>>();
+        if binary_ids.len() != binaries.len() {
+            return Err(IngestError::Validation(
+                "binary IDs must be distinct".into(),
+            ));
+        }
+        let membership_ids = manifest
+            .memberships
+            .iter()
+            .map(|member| member.binary_id)
+            .collect::<HashSet<_>>();
+        let ordinals = manifest
+            .memberships
+            .iter()
+            .map(|member| member.ordinal)
+            .collect::<HashSet<_>>();
+        if membership_ids != binary_ids || ordinals.len() != manifest.memberships.len() {
+            return Err(IngestError::Validation(
+                "aggregate membership IDs and ordinals must be distinct and match binaries".into(),
+            ));
+        }
+        let mut ordered_ordinals = ordinals.iter().copied().collect::<Vec<_>>();
+        ordered_ordinals.sort_unstable();
+        if manifest.memberships.iter().any(|member| member.ordinal < 0)
+            || ordered_ordinals != (0..manifest.memberships.len() as i32).collect::<Vec<_>>()
+        {
+            return Err(IngestError::Validation(
+                "aggregate membership ordinals must be contiguous from zero".into(),
+            ));
+        }
+        let domain_paths = manifest
+            .memberships
+            .iter()
+            .filter_map(|member| member.domain_path.as_deref())
+            .collect::<HashSet<_>>();
+        if domain_paths.len()
+            != manifest
+                .memberships
+                .iter()
+                .filter(|member| member.domain_path.is_some())
+                .count()
+            || manifest.memberships.iter().any(|member| {
+                member
+                    .domain_path
+                    .as_deref()
+                    .is_some_and(|path| path.trim().is_empty())
+            })
+        {
+            return Err(IngestError::Validation(
+                "non-null aggregate domain paths must be non-empty and distinct".into(),
+            ));
+        }
+        if manifest.functions.iter().any(|function| {
+            function
+                .binary_id
+                .is_none_or(|binary_id| !binary_ids.contains(&binary_id))
+        }) {
+            return Err(IngestError::Validation(
+                "every aggregate function must name a member binary".into(),
+            ));
+        }
+    } else if manifest.functions.iter().any(|function| {
+        function
+            .binary_id
+            .is_some_and(|binary_id| binary_id != binaries[0].binary_id)
+    }) {
+        return Err(IngestError::Validation(
+            "legacy functions must belong to the manifest binary".into(),
+        ));
+    }
     for function in &manifest.functions {
         validate_decimal(
             "function.virtual_address",
@@ -469,6 +597,47 @@ fn validate_manifest(manifest: &FidbfIngestManifest) -> Result<(), IngestError> 
         )?;
     }
     Ok(())
+}
+
+fn effective_binaries(manifest: &FidbfIngestManifest) -> Vec<&BinaryInput> {
+    manifest
+        .binary
+        .iter()
+        .chain(manifest.binaries.iter())
+        .collect()
+}
+
+fn ordered_memberships(manifest: &FidbfIngestManifest) -> Vec<FidbfBinaryMembershipInput> {
+    if let Some(binary) = &manifest.binary {
+        return vec![FidbfBinaryMembershipInput {
+            binary_id: binary.binary_id,
+            domain_path: None,
+            ordinal: 0,
+        }];
+    }
+    let mut memberships = manifest.memberships.clone();
+    memberships.sort_by_key(|member| member.ordinal);
+    memberships
+}
+
+fn ordered_binary_ids(manifest: &FidbfIngestManifest) -> Vec<Uuid> {
+    ordered_memberships(manifest)
+        .into_iter()
+        .map(|member| member.binary_id)
+        .collect()
+}
+
+fn binary_by_id(manifest: &FidbfIngestManifest, binary_id: Uuid) -> &BinaryInput {
+    effective_binaries(manifest)
+        .into_iter()
+        .find(|binary| binary.binary_id == binary_id)
+        .expect("validated manifest membership")
+}
+
+fn function_binary_id(manifest: &FidbfIngestManifest, function: &FunctionInput) -> Uuid {
+    function
+        .binary_id
+        .unwrap_or_else(|| effective_binaries(manifest)[0].binary_id)
 }
 
 fn require_nonempty(field: &str, value: &str) -> Result<(), IngestError> {
@@ -613,20 +782,63 @@ pub fn verify_source_signature(
 fn canonical_batch(manifest: &FidbfIngestManifest) -> Vec<u8> {
     let mut functions = manifest.functions.clone();
     functions.sort_by_key(|function| function.function_id);
-    let binary = canonical_binary(manifest);
-    let fields = std::iter::once(binary)
-        .chain(
+    let fields = if manifest.binary.is_some() {
+        let binary = canonical_binary(manifest, effective_binaries(manifest)[0]);
+        std::iter::once(binary)
+            .chain(
+                functions
+                    .iter()
+                    .map(|function| canonical_function(manifest, function)),
+            )
+            .collect::<Vec<_>>()
+    } else {
+        let mut fields = Vec::new();
+        for member in ordered_memberships(manifest) {
+            fields.push(canonical_membership(&member));
+            fields.push(canonical_binary(
+                manifest,
+                binary_by_id(manifest, member.binary_id),
+            ));
+        }
+        fields.extend(
             functions
                 .iter()
                 .map(|function| canonical_function(manifest, function)),
-        )
-        .collect::<Vec<_>>();
+        );
+        fields
+    };
     let references = fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    encode_fields(BATCH_MANIFEST_DOMAIN, &references)
+    encode_fields(
+        if manifest.binary.is_some() {
+            BATCH_MANIFEST_DOMAIN
+        } else {
+            BATCH_MANIFEST_V2_DOMAIN
+        },
+        &references,
+    )
 }
 
-fn canonical_binary(manifest: &FidbfIngestManifest) -> Vec<u8> {
-    let binary = &manifest.binary;
+fn canonical_binary(manifest: &FidbfIngestManifest, binary: &BinaryInput) -> Vec<u8> {
+    let content_md5 = if manifest.binary.is_some() {
+        binary
+            .content_md5
+            .as_ref()
+            .expect("validated legacy binary")
+            .as_str()
+            .as_bytes()
+            .to_vec()
+    } else {
+        encode_optional(binary.content_md5.as_ref().map(Md5Hex::as_str))
+    };
+    let size_bytes = if manifest.binary.is_some() {
+        binary
+            .size_bytes
+            .expect("validated legacy binary")
+            .to_be_bytes()
+            .to_vec()
+    } else {
+        encode_optional_i64(binary.size_bytes)
+    };
     let values = [
         encode_optional(binary.original_filename.as_deref()),
         encode_optional(binary.format.as_deref()),
@@ -649,8 +861,8 @@ fn canonical_binary(manifest: &FidbfIngestManifest) -> Vec<u8> {
             binary.binary_id.as_bytes(),
             manifest.batch.batch_id.as_bytes(),
             binary.content_sha256.as_str().as_bytes(),
-            binary.content_md5.as_str().as_bytes(),
-            &binary.size_bytes.to_be_bytes(),
+            &content_md5,
+            &size_bytes,
             &values[0],
             &values[1],
             &values[2],
@@ -671,6 +883,18 @@ fn canonical_binary(manifest: &FidbfIngestManifest) -> Vec<u8> {
     )
 }
 
+fn canonical_membership(member: &FidbfBinaryMembershipInput) -> Vec<u8> {
+    let domain_path = encode_optional(member.domain_path.as_deref());
+    encode_fields(
+        FIDBF_MEMBERSHIP_DOMAIN,
+        &[
+            member.binary_id.as_bytes(),
+            &member.ordinal.to_be_bytes(),
+            &domain_path,
+        ],
+    )
+}
+
 fn canonical_function(manifest: &FidbfIngestManifest, function: &FunctionInput) -> Vec<u8> {
     let values = [
         encode_optional(function.name.as_deref()),
@@ -687,7 +911,7 @@ fn canonical_function(manifest: &FidbfIngestManifest, function: &FunctionInput) 
         &[
             function.function_id.as_bytes(),
             &values[0],
-            manifest.binary.binary_id.as_bytes(),
+            function_binary_id(manifest, function).as_bytes(),
             manifest.fidbf.fidbf_id.as_bytes(),
             function.full_hash.as_str().as_bytes(),
             function.specific_hash.as_str().as_bytes(),
@@ -706,18 +930,28 @@ fn canonical_function(manifest: &FidbfIngestManifest, function: &FunctionInput) 
 }
 
 fn canonical_fidbf(manifest: &FidbfIngestManifest) -> Vec<u8> {
-    encode_fields(
-        FIDBF_RECORD_DOMAIN,
-        &[
-            manifest.fidbf.fidbf_id.as_bytes(),
-            manifest.binary.binary_id.as_bytes(),
-            manifest.fidbf.storage_path.as_bytes(),
-            manifest.fidbf.sha256.as_str().as_bytes(),
-            manifest.fidbf.md5.as_str().as_bytes(),
-            manifest.analyst_user_id.as_bytes(),
-            manifest.source.source_id.as_bytes(),
-        ],
-    )
+    let mut fields = vec![
+        manifest.fidbf.fidbf_id.as_bytes(),
+        manifest.fidbf.storage_path.as_bytes(),
+        manifest.fidbf.sha256.as_str().as_bytes(),
+        manifest.fidbf.md5.as_str().as_bytes(),
+        manifest.analyst_user_id.as_bytes(),
+        manifest.source.source_id.as_bytes(),
+    ];
+    let legacy_binary;
+    let membership_bytes;
+    if let Some(binary) = &manifest.binary {
+        legacy_binary = binary.binary_id;
+        fields.insert(1, legacy_binary.as_bytes());
+        encode_fields(FIDBF_RECORD_DOMAIN, &fields)
+    } else {
+        membership_bytes = ordered_memberships(manifest)
+            .iter()
+            .map(canonical_membership)
+            .collect::<Vec<_>>();
+        fields.extend(membership_bytes.iter().map(Vec::as_slice));
+        encode_fields(FIDBF_RECORD_V2_DOMAIN, &fields)
+    }
 }
 
 pub(crate) fn encode_optional(value: Option<&str>) -> Vec<u8> {
@@ -839,7 +1073,7 @@ fn insert_authoritative_rows(
     accepted_at: DateTime<Utc>,
 ) -> Result<(), IngestError> {
     insert_source_and_batch(transaction, manifest, prepared, signatures, accepted_at)?;
-    insert_binary_and_fidbf(transaction, manifest, signatures, accepted_at)?;
+    insert_binaries_and_fidbf(transaction, manifest, signatures, accepted_at)?;
     insert_functions(transaction, manifest)
 }
 
@@ -891,16 +1125,17 @@ fn insert_source_and_batch(
     Ok(())
 }
 
-fn insert_binary_and_fidbf(
+fn insert_binaries_and_fidbf(
     transaction: &mut Transaction<'_>,
     manifest: &FidbfIngestManifest,
     signatures: &AnalystSignatures,
     accepted_at: DateTime<Utc>,
 ) -> Result<(), IngestError> {
-    let binary = &manifest.binary;
-    transaction
-        .execute(
-            "INSERT INTO catalogue.binary_record
+    for binary in effective_binaries(manifest) {
+        let content_md5 = binary.content_md5.as_ref().map(Md5Hex::as_str);
+        transaction
+            .execute(
+                "INSERT INTO catalogue.binary_record
                 (binary_id, batch_id, content_sha256, content_md5, size_bytes,
                  original_filename, format, architecture, bit_width, endianness,
                  platform, abi, object_type, entry_point, image_base, build_id,
@@ -911,32 +1146,36 @@ fn insert_binary_and_fidbf(
                      $5,$6,$7,$8,$9,$10,$11,$12,$13,
                      CAST($14 AS text)::numeric, CAST($15 AS text)::numeric,
                      $16,$17,$18,$19,$20,$21,$22)",
-            &[
-                &binary.binary_id,
-                &manifest.batch.batch_id,
-                &binary.content_sha256.as_str(),
-                &binary.content_md5.as_str(),
-                &binary.size_bytes,
-                &binary.original_filename,
-                &binary.format,
-                &binary.architecture,
-                &binary.bit_width,
-                &binary.endianness,
-                &binary.platform,
-                &binary.abi,
-                &binary.object_type,
-                &binary.entry_point,
-                &binary.image_base,
-                &binary.build_id,
-                &binary.is_stripped,
-                &binary.compiler,
-                &accepted_at,
-                &manifest.analyst_user_id,
-                &binary.version,
-                &manifest.source.source_id,
-            ],
-        )
-        .map_err(IngestError::Database)?;
+                &[
+                    &binary.binary_id,
+                    &manifest.batch.batch_id,
+                    &binary.content_sha256.as_str(),
+                    &content_md5,
+                    &binary.size_bytes,
+                    &binary.original_filename,
+                    &binary.format,
+                    &binary.architecture,
+                    &binary.bit_width,
+                    &binary.endianness,
+                    &binary.platform,
+                    &binary.abi,
+                    &binary.object_type,
+                    &binary.entry_point,
+                    &binary.image_base,
+                    &binary.build_id,
+                    &binary.is_stripped,
+                    &binary.compiler,
+                    &accepted_at,
+                    &manifest.analyst_user_id,
+                    &binary.version,
+                    &manifest.source.source_id,
+                ],
+            )
+            .map_err(IngestError::Database)?;
+    }
+
+    let memberships = ordered_memberships(manifest);
+    let compatibility_binary_id = memberships[0].binary_id;
 
     transaction
         .execute(
@@ -949,7 +1188,7 @@ fn insert_binary_and_fidbf(
                      $6,$7,$8,$9)",
             &[
                 &manifest.fidbf.fidbf_id,
-                &binary.binary_id,
+                &compatibility_binary_id,
                 &manifest.fidbf.storage_path,
                 &manifest.fidbf.sha256.as_str(),
                 &manifest.fidbf.md5.as_str(),
@@ -960,6 +1199,22 @@ fn insert_binary_and_fidbf(
             ],
         )
         .map_err(IngestError::Database)?;
+
+    for member in &memberships {
+        transaction
+            .execute(
+                "INSERT INTO catalogue.fidbf_binary_membership
+                    (fidbf_id, binary_id, domain_path, ordinal)
+                 VALUES ($1,$2,$3,$4)",
+                &[
+                    &manifest.fidbf.fidbf_id,
+                    &member.binary_id,
+                    &member.domain_path,
+                    &member.ordinal,
+                ],
+            )
+            .map_err(IngestError::Database)?;
+    }
     Ok(())
 }
 
@@ -967,8 +1222,8 @@ fn insert_functions(
     transaction: &mut Transaction<'_>,
     manifest: &FidbfIngestManifest,
 ) -> Result<(), IngestError> {
-    let binary = &manifest.binary;
     for function in &manifest.functions {
+        let binary_id = function_binary_id(manifest, function);
         transaction
             .execute(
                 "INSERT INTO catalogue.function_record
@@ -979,7 +1234,7 @@ fn insert_functions(
                 &[
                     &function.function_id,
                     &function.name,
-                    &binary.binary_id,
+                    &binary_id,
                     &manifest.fidbf.fidbf_id,
                     &function.full_hash.as_str(),
                     &function.specific_hash.as_str(),
@@ -1055,11 +1310,11 @@ mod tests {
             batch: BatchInput {
                 batch_id: Uuid::from_u128(3),
             },
-            binary: BinaryInput {
+            binary: Some(BinaryInput {
                 binary_id: Uuid::from_u128(4),
                 content_sha256: Sha256Hex::new("1".repeat(64)).unwrap(),
-                content_md5: Md5Hex::new("2".repeat(32)).unwrap(),
-                size_bytes: 123,
+                content_md5: Some(Md5Hex::new("2".repeat(32)).unwrap()),
+                size_bytes: Some(123),
                 original_filename: Some("example.bin".into()),
                 format: Some("ELF".into()),
                 architecture: Some("x86_64".into()),
@@ -1074,7 +1329,9 @@ mod tests {
                 is_stripped: Some(false),
                 compiler: Some("gcc".into()),
                 version: None,
-            },
+            }),
+            binaries: Vec::new(),
+            memberships: Vec::new(),
             fidbf: FidbfInput {
                 fidbf_id: Uuid::from_u128(5),
                 storage_path: "objects/example.fidbf".into(),
@@ -1084,6 +1341,7 @@ mod tests {
             functions: vec![
                 FunctionInput {
                     function_id: Uuid::from_u128(7),
+                    binary_id: None,
                     name: Some("second".into()),
                     full_hash: FidHash::new("0123456789abcdef").unwrap(),
                     specific_hash: FidHash::new("fedcba9876543210").unwrap(),
@@ -1100,6 +1358,7 @@ mod tests {
                 },
                 FunctionInput {
                     function_id: Uuid::from_u128(6),
+                    binary_id: None,
                     name: Some("first".into()),
                     full_hash: FidHash::new("aaaaaaaaaaaaaaaa").unwrap(),
                     specific_hash: FidHash::new("bbbbbbbbbbbbbbbb").unwrap(),
@@ -1178,9 +1437,49 @@ mod tests {
     #[test]
     fn invalid_unsigned_decimal_is_rejected() {
         let (_file, mut manifest) = object_and_manifest();
-        manifest.binary.entry_point = Some("0x1000".into());
+        manifest.binary.as_mut().unwrap().entry_point = Some("0x1000".into());
         assert!(matches!(
             validate_manifest(&manifest),
+            Err(IngestError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn aggregate_manifest_binds_ordered_membership_and_function_binary() {
+        let (_file, mut aggregate) = object_and_manifest();
+        let first = aggregate.binary.take().unwrap();
+        let mut second = first.clone();
+        second.binary_id = Uuid::from_u128(8);
+        second.content_sha256 = Sha256Hex::new("3".repeat(64)).unwrap();
+        second.content_md5 = Some(Md5Hex::new("4".repeat(32)).unwrap());
+        aggregate.binaries = vec![first.clone(), second.clone()];
+        aggregate.memberships = vec![
+            FidbfBinaryMembershipInput {
+                binary_id: first.binary_id,
+                domain_path: Some("/example/one".into()),
+                ordinal: 0,
+            },
+            FidbfBinaryMembershipInput {
+                binary_id: second.binary_id,
+                domain_path: Some("/example/two".into()),
+                ordinal: 1,
+            },
+        ];
+        aggregate.functions[0].binary_id = Some(first.binary_id);
+        aggregate.functions[1].binary_id = Some(second.binary_id);
+
+        validate_manifest(&aggregate).unwrap();
+        let canonical = canonical_fidbf(&aggregate);
+        let mut reordered = aggregate.clone();
+        reordered.memberships.swap(0, 1);
+        reordered.memberships[0].ordinal = 0;
+        reordered.memberships[1].ordinal = 1;
+        assert_ne!(canonical, canonical_fidbf(&reordered));
+
+        let mut missing_binary = aggregate;
+        missing_binary.functions[0].binary_id = None;
+        assert!(matches!(
+            validate_manifest(&missing_binary),
             Err(IngestError::Validation(_))
         ));
     }
