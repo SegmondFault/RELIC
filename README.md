@@ -4,6 +4,8 @@ Whoever you are, you're here very early... As its early, but I didn't want to le
 
 **Reproducible Evidence for Lineage and Integrity of Code**
 
+First and foremost, this is currently a research project, and Cardboard Aided Design - the parts fit, but nothing is tested or validated. Yet.
+
 RELIC exists to make bounded, evidence backed assertions about the **legitimacy, heritage and origin of functions within binaries**.
 
 It combines BSim data, FIDBF records, reproducible provenance and a small supporting layer of machine learning. 
@@ -34,6 +36,7 @@ RELIC brings together:
 - signed submissions and moderation actions;
 - reproducibility evidence;
 - supporting machine-learning results.
+- signed, evidence-backed Source and Binary licensing assertions.
 
 ## Current status
 
@@ -46,6 +49,8 @@ The repository currently contains:
 - foundational Rust submission types and validation;
 - client-side analyst signing and atomic PostgreSQL FIDBF ingestion;
 - the working schema and implementation plan;
+- encrypted database/object/key backup and restore tooling;
+- BSim bundle upload/download, sparse-vector storage, cosine search and a one-shot Rust indexer;
 - a root-only server update script.
 
 The API, object-storage integration, matching services, proof API and
@@ -63,19 +68,31 @@ public API.
 - Independently submitted objects and moderation actions carry their own signatures.
 - Sources and provenance are recorded separately.
 - FIDBF and BSim data may be absent.
-- Provenance supports external reproduction without imposing one universal provenance format.
+- Provenance stores OCSF-style JSON seals while retaining `unmapped.relic` for lossless build recipes and evidence.
 - Uncertainty and missing evidence must remain visible.
 
 The ecological/artificial distinction and the recommended cell-seal JSON fields
 are documented in [`docs/provenance.md`](docs/provenance.md).
 
+Optional SPDX licensing assertions are documented in
+[`docs/licensing.md`](docs/licensing.md). They are additive and do not require
+existing Sources, Binaries or signed Batches to be rewritten.
+
+The additive Binary/library distinction and signed component claims are
+documented in [`docs/software-components.md`](docs/software-components.md).
+
+Emergent behaviour that belongs to a combination rather than one Function or
+Binary is represented by optional behavioural compositions, documented in
+[`docs/behavioural-compositions.md`](docs/behavioural-compositions.md).
+
 ## Repository structure
 
 ```text
-crates/     Small Rust domain components
+crates/     Small Rust domain components (including relic-bsim)
 database/   PostgreSQL schema and access policy
-docs/       Design notes and visual explainers
+docs/       Design notes and visual explainers (BSim format/vector docs included)
 design/     Working schema and implementation plan
+backup/     Backup scripts, systemd units and operator docs
 scripts/    Controlled operational scripts
 ```
 
@@ -95,20 +112,48 @@ Automatic extraction from an FIDBF is a deferred stretch goal.
 
 Items shown in parentheses in the implementation plan are stretch goals.
 
-## Planned integrity service
+## Integrity service
 
-The future append-only integrity layer is recorded as a design stub, including
+The append-only integrity layer includes
 an eight-step **MMR visual explainer** showing how permanent leaf indexes and
 peaks evolve as records are appended.
 
 See [`docs/integrity-mmr.md`](docs/integrity-mmr.md). The immutable checkpoint
-schema is defined; the MMR worker and proof service remain planned.
+schema and a working PostgreSQL checkpoint worker. Inclusion proofs are served by
+`GET /v1/integrity/{id}/proof` and checked offline by `relic-verify-proof`.
 
 The deliberately separate object, integrity-chain and MMR worker boundaries
 are documented in [`docs/workers.md`](docs/workers.md). Their pure calculation
-and signature code is implemented and tested. FIDBF admission now has a client
-signer and PostgreSQL adapter; MMR service entry points remain fail closed until
-their database and key-custody adapters are implemented and reviewed.
+and signature code is implemented and tested. FIDBF admission has a client
+signer and PostgreSQL adapter, and `relic-checkpoint-mmr` reconstructs, verifies,
+signs and stores real MMR frontiers from the database integrity chain.
+
+## BSim vectors
+
+The BSim object layer and the derived sparse-vector layer are separate. The
+signed BSim bundle remains the evidence; `relic-index-bsim` derives unique
+weighted vectors, signature rows and cosine-search metadata from it.
+
+See [`docs/bsim-vectors.md`](docs/bsim-vectors.md) for the schema, cosine
+functions, importer and read API, and
+[`docs/bsim-bundle-format.md`](docs/bsim-bundle-format.md) for the observed
+Ghidra/FIDB bundle format.
+
+## Backups
+
+The backup tooling is under [`backup/`](backup/) and is documented in
+[`backup/docs/backups.md`](backup/docs/backups.md). A database dump alone is not a complete
+RELIC backup: the encrypted run also covers the FIDBF/provenance object roots,
+the root-only system keys, PostgreSQL configuration and the manifest tying the
+Git commit and migrations to the dump.
+
+The VPS backup job runs as root from a systemd timer, encrypts every artifact
+with `age`, and pushes the completed run to a restricted rsync account on a
+separate backup host. The upload account cannot read or delete archived runs;
+retention runs on the backup host. The VPS/backup-host operator checklist is
+[`backup/docs/backup-handoff.md`](backup/docs/backup-handoff.md). It covers key generation,
+the restricted SSH account, the configuration file, the systemd units, the
+first backup, retention and the restore drill.
 
 ## Planned Bloom-filter acceleration
 
@@ -149,8 +194,10 @@ The server updater fetches and fast-forwards the shared checkout at `/srv/relic`
 
 Database changes are deliberately applied separately. After updating the
 checkout, run `scripts/apply-database-migrations.sh` as root. It installs the
-MMR checkpoint and BSim membership changes once, preserving existing BSim
-objects and associations, and safely reports changes already present.
+MMR checkpoint, BSim membership, licensing, inline OCSF provenance,
+software-component, behavioural-composition and BSim sparse-vector changes
+once, preserving existing records and safely reporting changes already
+present.
 
 ## Licence
 

@@ -19,8 +19,9 @@ its passphrase are deliberately absent from the repository and database.
 
 ## BYO-key registration
 
-Analysts create their own Ed25519 keypair locally. RELIC never assigns,
-generates, receives or recovers the private half.
+Analysts create their own Ed25519 keypair locally, as an encrypted OpenSSH key
+generated with `ssh-keygen` (see [Analyst signing keys](analyst-keys.md)).
+RELIC never assigns, generates, receives or recovers the private half.
 
 The intended multi-party flow is:
 
@@ -101,6 +102,28 @@ Required negative acceptance tests for every signed route are:
 - a signature copied from another operation/domain fails;
 - an unknown, revoked or incorrectly-role-scoped identity fails; and
 - every failure leaves the authoritative and integrity tables unchanged.
+
+New provenance submissions store their OCSF-style seal directly in
+`catalogue.provenance.object_data`. The API must require an object-valued JSON
+document, preserve the submitted OCSF version, and verify SHA-256 plus the
+compatibility MD5 against the agreed canonical JSON serialization before
+admission. RELIC-specific build recipe fields remain below `unmapped.relic`;
+the API must not silently discard unmapped evidence.
+
+Binary/component claims use the same signed-write rule. Components, releases
+and `binary_component_assertion` rows are each signed by their Analyst and
+written by their own route; the assertion's signature covers the Binary ID,
+release ID, relationship, basis, confidence, optional evidence-provenance ID
+and analyst identity. A component row without an assertion does not establish
+that a Binary contains that software.
+
+Behavioural compositions follow the same signed, atomic admission boundary.
+The composition and every Binary/Function member are signed together and
+written in one transaction; the database refuses members added later, so the
+membership a classification refers to cannot change. The classification
+(`POST /v1/classifications`) applies only to the composition: it must not be
+copied to individual members. A changed member set is a new composition
+followed by ordinary revocation of the superseded one.
 
 ## Atomic admission
 
