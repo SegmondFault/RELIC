@@ -1535,7 +1535,8 @@ REVOKE INSERT ON integrity, mmr_checkpoint FROM relic_app;
 -- signed format relic-verify could check yet), and new tables are not
 -- writable by the API unless a migration says so.
 REVOKE INSERT ON
-    source, batch, binary_record, fidbf, function_record, bsim, function_bsim,
+    source, batch, binary_record, fidbf, fidbf_binary_membership,
+    function_record, bsim, function_bsim,
     provenance, license_assertion, software_component, software_release,
     binary_component_assertion, behavioural_composition, composition_member,
     classification
@@ -1561,7 +1562,8 @@ GRANT USAGE ON SCHEMA catalogue TO relic_worker;
 -- read what they check. Contact details, registration requests and login
 -- challenges are not catalogue data and stay out of reach.
 GRANT SELECT ON
-    source, batch, binary_record, fidbf, function_record, bsim, function_bsim,
+    source, batch, binary_record, fidbf, fidbf_binary_membership,
+    function_record, bsim, function_bsim,
     provenance, license_assertion, software_component, software_release,
     binary_component_assertion, behavioural_composition, composition_member,
     classification, flag, flag_response, revocation, user_public,
@@ -1574,8 +1576,8 @@ TO relic_worker;
 -- appends integrity entries; relic-checkpoint-mmr appends checkpoints.
 -- Append-only: no UPDATE or DELETE.
 GRANT INSERT ON
-    source, batch, binary_record, fidbf, function_record, integrity, mmr_checkpoint,
-    bsim, function_bsim, provenance
+    source, batch, binary_record, fidbf, fidbf_binary_membership,
+    function_record, integrity, mmr_checkpoint, bsim, function_bsim, provenance
 TO relic_worker;
 
 -- relic-admit takes staged submissions and records their outcome; it never

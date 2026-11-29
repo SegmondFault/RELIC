@@ -18,7 +18,8 @@ NOT_CATALOGUE_DATA = {
     "registration_approval", "revocation_approval",
 }
 WORKER_INSERTS = {
-    "source", "batch", "binary_record", "fidbf", "function_record", "integrity", "mmr_checkpoint",
+    "source", "batch", "binary_record", "fidbf", "fidbf_binary_membership",
+    "function_record", "integrity", "mmr_checkpoint",
     "bsim", "function_bsim", "provenance",
     "bsim_weight_scheme", "bsim_idf_lookup", "bsim_vector", "bsim_vector_feature",
     "bsim_signature", "bsim_index_state",
