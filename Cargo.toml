@@ -9,6 +9,7 @@ members = [
     "crates/relic-proof",
     "crates/relic-verify",
     "crates/relic-bsim",
+    "experiments/relic-bloom-reference",
 ]
 resolver = "2"
 
