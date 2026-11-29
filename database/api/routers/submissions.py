@@ -264,7 +264,15 @@ def _bsim_bundle(object_json: str) -> dict[str, Any] | None:
         return None
     if not isinstance(bundle, dict):
         raise HTTPException(status_code=422, detail="object_json.bundle must be an object")
-    for field in ("sha256", "md5", "bytes", "storage_path", "schema_version"):
+    for field in (
+        "sha256",
+        "md5",
+        "bytes",
+        "content_sha256",
+        "member_count",
+        "storage_path",
+        "schema_version",
+    ):
         if field not in bundle:
             raise HTTPException(status_code=422, detail=f"object_json.bundle.{field} is required")
     sha256 = bundle["sha256"]
@@ -279,6 +287,19 @@ def _bsim_bundle(object_json: str) -> dict[str, Any] | None:
         raise HTTPException(status_code=422, detail="object_json.bundle.md5 must be lowercase MD5")
     if not isinstance(bundle["bytes"], int) or bundle["bytes"] <= 0:
         raise HTTPException(status_code=422, detail="object_json.bundle.bytes must be positive")
+    content_sha256 = bundle["content_sha256"]
+    if not isinstance(content_sha256, str) or len(content_sha256) != 64 or any(
+        c not in "0123456789abcdef" for c in content_sha256
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="object_json.bundle.content_sha256 must be lowercase SHA-256",
+        )
+    if not isinstance(bundle["member_count"], int) or bundle["member_count"] <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="object_json.bundle.member_count must be positive",
+        )
     if not isinstance(bundle["storage_path"], str) or not bundle["storage_path"]:
         raise HTTPException(status_code=422, detail="object_json.bundle.storage_path must be non-empty")
     if not isinstance(bundle["schema_version"], str) or not bundle["schema_version"]:

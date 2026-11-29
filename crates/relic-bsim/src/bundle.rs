@@ -293,11 +293,6 @@ pub fn parse_bundle(
         .get("profile/weights.xml")
         .ok_or_else(|| BundleError::MemberMissing("profile/weights.xml".into()))?;
     let weights = parse_weights(weights_bytes, &configuration)?;
-    if weights.settings != configuration.settings {
-        return Err(BundleError::Metadata(
-            "profile settings disagree with weights".into(),
-        ));
-    }
 
     let summary_bytes = members
         .get("semantic-summary.json")
@@ -468,4 +463,111 @@ fn hex(bytes: &[u8]) -> String {
         write!(out, "{byte:02x}").expect("writing to String");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs::File};
+
+    use md5::Md5;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn weights_xml() -> Vec<u8> {
+        let mut xml =
+            String::from("<weights settings=\"0x4d\"><weightfactory scale=\"1\" addend=\"0\">");
+        for _ in 0..512 {
+            xml.push_str("<idf>1</idf>");
+        }
+        for _ in 0..64 {
+            xml.push_str("<tf>1</tf>");
+        }
+        xml.push_str("</weightfactory></weights>");
+        xml.into_bytes()
+    }
+
+    fn append(builder: &mut tar::Builder<zstd::Encoder<'_, File>>, path: &str, bytes: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(bytes.len()).unwrap());
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, bytes).unwrap();
+    }
+
+    #[test]
+    fn parses_a_complete_bundle_archive() {
+        let directory = tempdir().unwrap();
+        let storage_path = "bundle.tar.zst";
+        let archive_path = directory.path().join(storage_path);
+        let mut members = BTreeMap::from([
+            (
+                "profile/configuration.xml",
+                b"<dbconfig><info><name>test</name><settings>0x4d</settings></info></dbconfig>"
+                    .to_vec(),
+            ),
+            ("profile/weights.xml", weights_xml()),
+            (
+                "semantic-summary.json",
+                serde_json::to_vec(&json!({
+                    "program_count": 1,
+                    "programs": [{
+                        "feature_entries": 1,
+                        "signatures_emitted": 1,
+                        "xml": {"member": "sigs_test"}
+                    }],
+                    "signature_count": 1,
+                    "unique_vector_count": 1
+                }))
+                .unwrap(),
+            ),
+            (
+                "signatures/sigs_test",
+                br#"<description settings="0x4d"><execlist>
+                    <exe><md5>0123456789abcdef0123456789abcdef</md5></exe>
+                    <fdesc name="one" addr="0x1000"><lshcosine><hash>0x1</hash></lshcosine></fdesc>
+                    </execlist></description>"#
+                    .to_vec(),
+            ),
+        ]);
+        let content_sha256 = "a".repeat(64);
+        let manifest = serde_json::to_vec(&json!({
+            "content_sha256": content_sha256,
+            "members": members.iter().map(|(path, bytes)| json!({
+                "bytes": bytes.len(),
+                "path": path,
+                "sha256": sha256_hex(bytes)
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        members.insert("content-manifest.json", manifest);
+
+        let output = File::create(&archive_path).unwrap();
+        let encoder = zstd::Encoder::new(output, 0).unwrap();
+        let mut builder = tar::Builder::new(encoder);
+        for (path, bytes) in &members {
+            append(&mut builder, path, bytes);
+        }
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap();
+
+        let archive = std::fs::read(&archive_path).unwrap();
+        let object = json!({
+            "bundle": {
+                "bytes": archive.len(),
+                "content_sha256": content_sha256,
+                "md5": hex(&Md5::digest(&archive)),
+                "member_count": members.len(),
+                "schema_version": "fidb-bsim-signature-bundle/v1",
+                "sha256": sha256_hex(&archive),
+                "storage_path": storage_path
+            }
+        });
+        let parsed = parse_bundle(directory.path(), &"f".repeat(64), &object).unwrap();
+        assert_eq!(parsed.settings, 0x4d);
+        assert_eq!(parsed.signature_count(), 1);
+        assert_eq!(parsed.distinct_vector_count(), 1);
+        assert_eq!(parsed.feature_entry_count, 1);
+    }
 }

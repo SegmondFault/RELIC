@@ -15,6 +15,10 @@ pub enum WeightError {
     TfCount { found: usize },
     #[error("invalid weight value: {0}")]
     Value(String),
+    #[error(
+        "weights.xml settings {weights:#x} do not match configuration.xml settings {configuration:#x}"
+    )]
+    SettingsMismatch { configuration: i32, weights: i32 },
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +110,16 @@ pub fn parse_weights(
     let document =
         roxmltree::Document::parse(text).map_err(|error| WeightError::Xml(error.to_string()))?;
     let root = document.root_element();
+    let settings = root
+        .attribute("settings")
+        .and_then(parse_int)
+        .ok_or_else(|| WeightError::Xml("missing weights.settings".into()))?;
+    if settings != configuration.settings {
+        return Err(WeightError::SettingsMismatch {
+            configuration: configuration.settings,
+            weights: settings,
+        });
+    }
     let factory = root
         .descendants()
         .find(|node| node.tag_name().name() == "weightfactory")
@@ -157,7 +171,7 @@ pub fn parse_weights(
     Ok(WeightScheme {
         weights_sha256: sha256_hex(bytes),
         name: configuration.name.clone(),
-        settings: configuration.settings,
+        settings,
         scale,
         addend,
         idf_weights,
@@ -231,5 +245,20 @@ mod tests {
         assert_eq!(scheme.idf_count(0x1234_abcd), 3);
         assert!((scheme.coefficient(0x1234_abcd, 2) - 2.0).abs() < 1e-12);
         assert!((scheme.coefficient(0xffff_ffff, 1) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_weights_with_different_settings() {
+        let configuration =
+            parse_configuration(b"<dbconfig><info><settings>0x4e</settings></info></dbconfig>")
+                .unwrap();
+        let error = parse_weights(weights_xml().as_bytes(), &configuration).unwrap_err();
+        assert!(matches!(
+            error,
+            WeightError::SettingsMismatch {
+                configuration: 0x4e,
+                weights: 0x4d
+            }
+        ));
     }
 }

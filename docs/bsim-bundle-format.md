@@ -73,6 +73,7 @@ values are:
 
 `profile/weights.xml` contains:
 
+- a `settings` attribute that must equal `configuration.xml`;
 - 512 raw `<idf>` values;
 - 64 raw `<tf>` values;
 - a 1,000-entry `<idflookup>` mapping feature hashes to normalized counts;
@@ -134,6 +135,7 @@ not need to reparse the weight XML.
 The importer verifies:
 
 - archive size, SHA-256 and MD5 against the signed metadata;
+- `configuration.xml` and `weights.xml` settings agree;
 - every `content-manifest.json` member's size and SHA-256;
 - every signature file's settings against `configuration.xml`;
 - parsed counts against `semantic-summary.json`:
