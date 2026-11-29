@@ -316,8 +316,12 @@ GET /v1/bsim-signatures/{signature_id}/similar
 GET /v1/bsim-signatures/{left}/cosine/{right}
 ```
 
-The similar route accepts `limit`, `min_similarity` and `probe_features` and
-returns the same bundle/signature metadata as the single-signature route,
+The similar route accepts `limit`, `min_similarity`, `probe_features` and
+`exact`. Its default candidate discovery is accelerated and therefore may
+miss a signature that overlaps only outside the highest-weight probe
+features. Scoring of every discovered candidate is exact. Set `exact=true`
+to use every query feature for exhaustive candidate discovery. The response
+contains the same bundle/signature metadata as the single-signature route,
 plus `similarity` and `shared_features`.
 
 The download route streams the exact `.tar.zst` archive from

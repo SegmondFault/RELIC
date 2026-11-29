@@ -793,9 +793,13 @@ async def similar_bsim_signatures(
     conn: ConnDep,
     limit: Limit = 20,
     min_similarity: float = Query(0.0, ge=0.0, le=1.0),
-    probe_features: int | None = Query(64, ge=1, le=100_000),
+    probe_features: int = Query(64, ge=1, le=4096),
+    exact: bool = Query(
+        False,
+        description="Use every query feature for exhaustive candidate discovery",
+    ),
 ):
-    """Nearest signatures to one stored BSim signature, with evidence metadata."""
+    """Nearest signatures with exact scoring after approximate or exhaustive discovery."""
     exists = await conn.execute(
         "SELECT 1 FROM catalogue.bsim_signature WHERE bsim_signature_id = %s",
         (signature_id,),
@@ -810,7 +814,7 @@ async def similar_bsim_signatures(
             "      JOIN catalogue.bsim_signature_view AS v USING (bsim_signature_id)",
         )
         + " ORDER BY nearest.similarity DESC, v.bsim_signature_id",
-        (signature_id, limit, min_similarity, probe_features),
+        (signature_id, limit, min_similarity, None if exact else probe_features),
     )
     return await cur.fetchall()
 

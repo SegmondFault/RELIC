@@ -476,7 +476,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-STRICT
 SET search_path = catalogue, pg_temp
 AS $$
     WITH target AS (

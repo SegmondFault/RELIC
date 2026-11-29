@@ -6,9 +6,12 @@ import hashlib
 import json
 import uuid
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from api.main import create_app
+from api.routers.submissions import _bsim_bundle
 
 from .conftest import login, make_settings
 
@@ -183,6 +186,122 @@ def test_bsim_signature_and_similarity_routes(client, database):
     response = client.get(f"/v1/bsim/{bsim_id}/index-status", headers=headers)
     assert response.status_code == 200, response.text
     assert response.json()["index_state"] == "pending"
+
+
+def test_bsim_similarity_exact_mode_finds_low_weight_overlap(client, database):
+    analyst = database.create_user("analyst")
+    headers = {"Authorization": f"Bearer {login(client, analyst)}"}
+    source_id, bsim_id = uuid.uuid4(), uuid.uuid4()
+    target_vector, candidate_vector = uuid.uuid4(), uuid.uuid4()
+    target_signature, candidate_signature = uuid.uuid4(), uuid.uuid4()
+    weights = "d" * 64
+    database.execute(
+        "INSERT INTO catalogue.source"
+        " (source_id, name, source_type, retrieved_at, submitted_by_analyst_id, signature)"
+        " VALUES (%s, 'exact-search-test', 'BSIM-TEST', clock_timestamp(), %s, %s)",
+        (source_id, analyst.user_id, b"\x00" * 64),
+    )
+    object_text = '{"library":"exact-search-test"}'
+    object_sha, object_md5 = _digest(object_text)
+    database.execute(
+        "INSERT INTO catalogue.bsim"
+        " (bsim_id, object_data, object_json, sha256, md5, submitted_by_user_id, signature, source_id)"
+        " VALUES (%s, %s::jsonb, %s, %s, %s, %s, %s, %s)",
+        (
+            bsim_id,
+            object_text,
+            object_text,
+            object_sha,
+            object_md5,
+            analyst.user_id,
+            b"\x00" * 64,
+            source_id,
+        ),
+    )
+    database.execute(
+        "INSERT INTO catalogue.bsim_weight_scheme"
+        " (weights_sha256, name, scale, addend, idf_weights, tf_weights)"
+        " VALUES (%s, 'test', 1.0, 0.0,"
+        " array_fill(1.0::float8, ARRAY[512]), array_fill(1.0::float8, ARRAY[64]))",
+        (weights,),
+    )
+    database.execute(
+        "INSERT INTO catalogue.bsim_vector"
+        " (bsim_vector_id, vector_sha256, weights_sha256, settings, feature_count, hash_count, norm)"
+        " VALUES (%s, %s, %s, 77, 65, 65, sqrt(257.0)),"
+        "        (%s, %s, %s, 77, 1, 1, 1.0)",
+        (target_vector, "e" * 64, weights, candidate_vector, "f" * 64, weights),
+    )
+    database.execute(
+        "INSERT INTO catalogue.bsim_vector_feature"
+        " (bsim_vector_id, feature_hash, tf, idf_count, coefficient)"
+        " SELECT %s, feature, 1, 0, CASE WHEN feature = 65 THEN 1.0 ELSE 2.0 END"
+        " FROM generate_series(1, 65) AS feature",
+        (target_vector,),
+    )
+    database.execute(
+        "INSERT INTO catalogue.bsim_vector_feature"
+        " (bsim_vector_id, feature_hash, tf, idf_count, coefficient)"
+        " VALUES (%s, 65, 1, 0, 1.0)",
+        (candidate_vector,),
+    )
+    database.execute(
+        "INSERT INTO catalogue.bsim_signature"
+        " (bsim_signature_id, bsim_id, bsim_vector_id, executable_md5, function_name)"
+        " VALUES (%s, %s, %s, %s, 'target'), (%s, %s, %s, %s, 'candidate')",
+        (
+            target_signature,
+            bsim_id,
+            target_vector,
+            "d" * 32,
+            candidate_signature,
+            bsim_id,
+            candidate_vector,
+            "e" * 32,
+        ),
+    )
+
+    approximate = client.get(
+        f"/v1/bsim-signatures/{target_signature}/similar", headers=headers
+    )
+    assert approximate.status_code == 200, approximate.text
+    approximate_ids = {
+        row["bsim_signature_id"] for row in approximate.json()
+    }
+    assert str(candidate_signature) not in approximate_ids
+
+    exact = client.get(
+        f"/v1/bsim-signatures/{target_signature}/similar?exact=true", headers=headers
+    )
+    assert exact.status_code == 200, exact.text
+    exact_ids = {row["bsim_signature_id"] for row in exact.json()}
+    assert str(candidate_signature) in exact_ids
+
+    excessive = client.get(
+        f"/v1/bsim-signatures/{target_signature}/similar?probe_features=4097",
+        headers=headers,
+    )
+    assert excessive.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content_sha256", None),
+        ("content_sha256", "not-a-digest"),
+        ("member_count", None),
+        ("member_count", 0),
+    ],
+)
+def test_bsim_bundle_metadata_is_validated_before_staging(field, value):
+    bundle = _bundle_object(b"bundle", "bsim/sha256/00/placeholder.tar.zst")["bundle"]
+    if value is None:
+        bundle.pop(field)
+    else:
+        bundle[field] = value
+    with pytest.raises(HTTPException) as error:
+        _bsim_bundle(json.dumps({"bundle": bundle}))
+    assert error.value.status_code == 422
 
 
 def test_bsim_bundle_upload_staging(client, database):
