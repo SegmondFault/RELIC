@@ -20,7 +20,11 @@ NOT_CATALOGUE_DATA = {
 WORKER_INSERTS = {
     "source", "batch", "binary_record", "fidbf", "function_record", "integrity", "mmr_checkpoint",
     "bsim", "function_bsim", "provenance",
+    "bsim_weight_scheme", "bsim_idf_lookup", "bsim_vector", "bsim_vector_feature",
+    "bsim_signature", "bsim_index_state",
 }
+WORKER_UPDATES = {"bsim_index_state"}
+WORKER_DELETES = {"bsim_signature"}
 
 
 def _tables(database) -> set[str]:
@@ -67,8 +71,10 @@ def test_worker_login_privileges(database):
     tables = _tables(database)
     assert _granted(database, "relic_worker", "SELECT") == tables - NOT_CATALOGUE_DATA
     assert _granted(database, "relic_worker", "INSERT") == WORKER_INSERTS
-    assert _granted(database, "relic_worker", "UPDATE") == set()
-    assert _granted(database, "relic_worker", "DELETE") == set()
+    # The admitted BSim is immutable evidence. Only its rebuildable sparse
+    # search index may be refreshed by the worker.
+    assert _granted(database, "relic_worker", "UPDATE") == WORKER_UPDATES
+    assert _granted(database, "relic_worker", "DELETE") == WORKER_DELETES
     # Only a submission's outcome, never what was submitted.
     columns = {
         row[0]
