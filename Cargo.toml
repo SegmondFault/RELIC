@@ -8,6 +8,7 @@ members = [
     "crates/relic-object-worker",
     "crates/relic-proof",
     "crates/relic-verify",
+    "crates/relic-bsim",
 ]
 resolver = "2"
 

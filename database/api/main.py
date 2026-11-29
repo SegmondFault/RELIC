@@ -86,6 +86,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_bytes=settings.max_body_bytes,
         larger=[
             ("/v1/fidbf-objects", settings.max_object_bytes),
+            ("/v1/bsim-objects", settings.max_bsim_bundle_bytes),
             ("/v1/fidbf", settings.max_submission_bytes),
             ("/v1/bsim", settings.max_submission_bytes),
             ("/v1/provenance", settings.max_submission_bytes),

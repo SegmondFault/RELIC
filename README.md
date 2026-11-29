@@ -50,6 +50,7 @@ The repository currently contains:
 - client-side analyst signing and atomic PostgreSQL FIDBF ingestion;
 - the working schema and implementation plan;
 - encrypted database/object/key backup and restore tooling;
+- BSim bundle upload/download, sparse-vector storage, cosine search and a one-shot Rust indexer;
 - a root-only server update script.
 
 The API, object-storage integration, matching services, proof API and
@@ -87,9 +88,9 @@ Binary is represented by optional behavioural compositions, documented in
 ## Repository structure
 
 ```text
-crates/     Small Rust domain components
+crates/     Small Rust domain components (including relic-bsim)
 database/   PostgreSQL schema and access policy
-docs/       Design notes and visual explainers
+docs/       Design notes and visual explainers (BSim format/vector docs included)
 design/     Working schema and implementation plan
 backup/     Backup scripts, systemd units and operator docs
 scripts/    Controlled operational scripts
@@ -126,6 +127,17 @@ are documented in [`docs/workers.md`](docs/workers.md). Their pure calculation
 and signature code is implemented and tested. FIDBF admission has a client
 signer and PostgreSQL adapter, and `relic-checkpoint-mmr` reconstructs, verifies,
 signs and stores real MMR frontiers from the database integrity chain.
+
+## BSim vectors
+
+The BSim object layer and the derived sparse-vector layer are separate. The
+signed BSim bundle remains the evidence; `relic-index-bsim` derives unique
+weighted vectors, signature rows and cosine-search metadata from it.
+
+See [`docs/bsim-vectors.md`](docs/bsim-vectors.md) for the schema, cosine
+functions, importer and read API, and
+[`docs/bsim-bundle-format.md`](docs/bsim-bundle-format.md) for the observed
+Ghidra/FIDB bundle format.
 
 ## Backups
 
@@ -173,9 +185,10 @@ The server updater fetches and fast-forwards the shared checkout at `/srv/relic`
 
 Database changes are deliberately applied separately. After updating the
 checkout, run `scripts/apply-database-migrations.sh` as root. It installs the
-MMR checkpoint, BSim membership, licensing, inline OCSF provenance and
-software-component and behavioural-composition changes once, preserving
-existing records and safely reporting changes already present.
+MMR checkpoint, BSim membership, licensing, inline OCSF provenance,
+software-component, behavioural-composition and BSim sparse-vector changes
+once, preserving existing records and safely reporting changes already
+present.
 
 ## Licence
 

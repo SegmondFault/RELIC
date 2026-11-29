@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use md5::{Digest as _, Md5};
 use postgres::Transaction;
 use relic_crypto::{SystemSigner, encode_fields, sha256, verify_digest_signature};
+use relic_domain::{Md5Hex, Sha256Hex};
 use relic_integrity_worker::{
     BsimRecord, ProvenanceRecord, bsim_record_hash, provenance_record_hash,
 };
@@ -36,6 +37,27 @@ pub const PROVENANCE_SIGNATURE_DOMAIN: &[u8] = b"RELIC:analyst-provenance-signat
 pub const MAX_OBJECT_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Most function links one `BSim` object may carry.
 pub const MAX_BSIM_FUNCTIONS: usize = 10_000;
+
+/// The canonical relative path of a `BSim` bundle under `RELIC_BSIM_ROOT`.
+#[must_use]
+pub fn canonical_bsim_storage_path(sha256_hex: &str) -> String {
+    format!(
+        "bsim/sha256/{}/{sha256_hex}.tar.zst",
+        &sha256_hex[..2.min(sha256_hex.len())]
+    )
+}
+
+/// Bundle metadata inside a signed `BSim` object.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BsimBundle {
+    pub sha256: Sha256Hex,
+    pub md5: Md5Hex,
+    pub bytes: u64,
+    pub content_sha256: Sha256Hex,
+    pub member_count: u64,
+    pub schema_version: String,
+    pub storage_path: String,
+}
 
 /// One function occurrence a `BSim` object describes.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -182,11 +204,49 @@ impl BsimSubmission {
         self
     }
 
+    /// Parse and validate the optional bundle metadata in `object_json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a bundle is present but malformed or is not at
+    /// the canonical content-addressed path.
+    pub fn bundle(&self) -> Result<Option<BsimBundle>, IngestError> {
+        let value: serde_json::Value =
+            serde_json::from_str(&self.object_json).map_err(|error| {
+                IngestError::Validation(format!("object_json is not JSON: {error}"))
+            })?;
+        let Some(bundle) = value.get("bundle") else {
+            return Ok(None);
+        };
+        let bundle: BsimBundle = serde_json::from_value(bundle.clone())
+            .map_err(|error| IngestError::Validation(format!("invalid BSim bundle: {error}")))?;
+        if bundle.schema_version.trim().is_empty() {
+            return Err(IngestError::Validation(
+                "BSim bundle schema_version must not be empty".into(),
+            ));
+        }
+        if bundle.bytes == 0 || bundle.member_count == 0 {
+            return Err(IngestError::Validation(
+                "BSim bundle bytes and member_count must be positive".into(),
+            ));
+        }
+        if bundle.storage_path != canonical_bsim_storage_path(bundle.sha256.as_str()) {
+            return Err(IngestError::Validation(format!(
+                "BSim bundle storage_path must be {}",
+                canonical_bsim_storage_path(bundle.sha256.as_str())
+            )));
+        }
+        Ok(Some(bundle))
+    }
+
     fn validate(&self) -> Result<(), IngestError> {
         validate_object_json(&self.object_json)?;
-        if self.functions.is_empty() || self.functions.len() > MAX_BSIM_FUNCTIONS {
+        let bundle = self.bundle()?;
+        if self.functions.len() > MAX_BSIM_FUNCTIONS
+            || (bundle.is_none() && self.functions.is_empty())
+        {
             return Err(IngestError::Validation(format!(
-                "a BSim object links 1 to {MAX_BSIM_FUNCTIONS} functions"
+                "a non-bundle BSim object links 1 to {MAX_BSIM_FUNCTIONS} functions; a bundle may link 0 to {MAX_BSIM_FUNCTIONS}"
             )));
         }
         let mut sorted = self.functions.clone();

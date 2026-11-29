@@ -21,6 +21,8 @@ services:
       - ${RELIC_STAGING_DIR:-/var/lib/relic/staging}:/var/lib/relic/staging
       # Admitted FIDBF objects, served by GET /v1/fidbf/{id}/download.
       - ${RELIC_FIDBF_ROOT:-/srv/relic-objects}:/srv/relic-objects:ro
+      # Admitted BSim archives, served by GET /v1/bsim/{id}/download.
+      - ${RELIC_BSIM_ROOT:-/srv/relic-data}:/srv/relic-data:ro
     cap_drop:
       - ALL
     security_opt:
