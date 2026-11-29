@@ -17,6 +17,7 @@ ocsf_component_migration="$relic_dir/database/migrations/006-ocsf-provenance-and
 behavioural_composition_migration="$relic_dir/database/migrations/007-behavioural-compositions.sql"
 key_auth_migration="$relic_dir/database/migrations/008-key-auth-registration-and-rbac.sql"
 integrity_order_migration="$relic_dir/database/migrations/009-integrity-id-follows-chain.sql"
+bsim_vector_migration="$relic_dir/database/migrations/010-bsim-sparse-vectors.sql"
 
 for migration_file in \
     "$mmr_migration" \
@@ -26,7 +27,8 @@ for migration_file in \
     "$ocsf_component_migration" \
     "$behavioural_composition_migration" \
     "$key_auth_migration" \
-    "$integrity_order_migration"; do
+    "$integrity_order_migration" \
+    "$bsim_vector_migration"; do
     if [[ ! -f "$migration_file" ]]; then
         echo "Migration file not found: $migration_file" >&2
         exit 1
@@ -199,4 +201,24 @@ else
         -f "$integrity_order_migration"
 
     echo "Installed the rule that integrity ids follow the chain (inclusion proofs rely on it)."
+fi
+
+bsim_vectors_installed="$(
+    runuser -u postgres -- psql --no-psqlrc -X -d "$database_name" -Atqc \
+        "SELECT CASE WHEN
+            to_regclass('catalogue.bsim_vector') IS NOT NULL
+            AND to_regclass('catalogue.bsim_vector_feature') IS NOT NULL
+            AND to_regclass('catalogue.bsim_signature') IS NOT NULL
+        THEN 1 ELSE 0 END"
+)"
+
+if [[ "$bsim_vectors_installed" == "1" ]]; then
+    echo "BSim sparse vectors and cosine functions are already installed."
+else
+    runuser -u postgres -- psql --no-psqlrc -X \
+        -v ON_ERROR_STOP=1 \
+        -d "$database_name" \
+        -f "$bsim_vector_migration"
+
+    echo "Installed BSim sparse vectors, signatures and cosine search functions."
 fi
