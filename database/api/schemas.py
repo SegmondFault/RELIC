@@ -338,6 +338,52 @@ class FunctionBsim(BaseModel):
     created_at: datetime
 
 
+class BsimSignature(BaseModel):
+    bsim_signature_id: UUID
+    bsim_id: UUID
+    bsim_vector_id: UUID
+    library: str | None
+    library_version: str | None
+    route_id: str | None
+    treatment_id: str | None
+    exact_identity: str | None
+    test_only: bool
+    signature_valid: bool
+    executable_md5: str
+    input_name: str | None
+    language_id: str | None
+    compiler_spec_id: str | None
+    function_name: str | None
+    entry_address: str | None
+    callgraph_edge_count: int
+    feature_count: int
+    hash_count: int
+    norm: float
+    revoked: bool
+
+
+class BsimSimilarityMatch(BsimSignature):
+    similarity: float
+    shared_features: int
+
+
+class BsimCosine(BaseModel):
+    similarity: float | None
+
+
+class BsimIndexStatus(BaseModel):
+    bsim_id: UUID
+    bundle_sha256: str | None
+    source_sha256: str
+    status: str | None
+    index_state: str
+    indexed_at: datetime | None
+    signature_count: int | None
+    distinct_vector_count: int | None
+    feature_entry_count: int | None
+    error: str | None
+
+
 class Provenance(BaseModel):
     provenance_id: UUID
     source_id: UUID
@@ -829,7 +875,7 @@ class BsimSubmissionIn(_Request):
     analyst_id: UUID = Field(description="The submitting Analyst: must be the caller")
     source_id: UUID
     object_json: ObjectJson
-    functions: list[FunctionLinkIn] = Field(min_length=1, max_length=MAX_BSIM_FUNCTIONS)
+    functions: list[FunctionLinkIn] = Field(max_length=MAX_BSIM_FUNCTIONS)
     signature: HexSignature
 
     @model_validator(mode="after")

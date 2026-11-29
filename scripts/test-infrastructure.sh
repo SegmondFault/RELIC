@@ -26,11 +26,12 @@ project="relic-infra-test"
 me="$(id -un)"
 work="$(mktemp -d)"
 sock="$work/socket"
-# The API's staging directory and the FIDBF object store. Production gives
-# the staging directory to the container's user with the worker's group
+# The API's staging directory and the FIDBF/BSim object stores. Production
+# gives the staging directory to the container's user with the worker's group
 # (docs/deployment.md); here the container (uid 10001) only needs to write.
 staging="$work/staging"
 store="$work/objects"
+bsim="$work/bsim-objects"
 data="$work/data"
 target="$repo/target/debug"
 api="https://localhost:${https_port}/v1"
@@ -40,7 +41,7 @@ fail=0
 
 compose() {
     RELIC_HOST=localhost RELIC_PG_SOCKET_DIR="$sock" RELIC_STAGING_DIR="$staging" \
-        RELIC_FIDBF_ROOT="$store" docker compose -p "$project" \
+        RELIC_FIDBF_ROOT="$store" RELIC_BSIM_ROOT="$bsim" docker compose -p "$project" \
         --env-file "$work/compose.env" \
         -f "$repo/database/api/docker-compose.yml" -f "$work/override.yml" "$@"
 }
@@ -142,8 +143,9 @@ assert n == 1, "Caddyfile ACME block not found"
 open(sys.argv[2], "w").write(text)
 PY
 : > "$work/compose.env"
-mkdir -p "$staging" "$store"
+mkdir -p "$staging" "$store" "$bsim"
 chmod 2777 "$staging"
+chmod 0755 "$bsim"
 cat > "$work/override.yml" <<EOF
 services:
   api:
@@ -204,6 +206,9 @@ try: open('/var/run/postgresql/x', 'w'); print('writable')
 except OSError: print('read-only')")"
 check "API container: object store is read-only" read-only "$(container_probe "
 try: open('/srv/relic-objects/x', 'w'); print('writable')
+except OSError: print('read-only')")"
+check "API container: BSim store is read-only" read-only "$(container_probe "
+try: open('/srv/relic-data/x', 'w'); print('writable')
 except OSError: print('read-only')")"
 
 # ---------------------------------------------------------------------------

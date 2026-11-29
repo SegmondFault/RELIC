@@ -28,15 +28,15 @@
 	}
 	# FIDBF uploads, then submissions (FIDBF manifests, BSim, provenance),
 	# then everything else. The API enforces the same limits.
-	@object_upload path /v1/fidbf-objects/*
+	@object_upload path /v1/fidbf-objects/* /v1/bsim-objects/*
 	request_body @object_upload {
-		max_size 64MB
+		max_size 256MB
 	}
 	@submission path /v1/fidbf /v1/bsim /v1/provenance
 	request_body @submission {
 		max_size 4MB
 	}
-	@other not path /v1/fidbf-objects/* /v1/fidbf /v1/bsim /v1/provenance
+	@other not path /v1/fidbf-objects/* /v1/bsim-objects/* /v1/fidbf /v1/bsim /v1/provenance
 	request_body @other {
 		max_size 1MB
 	}

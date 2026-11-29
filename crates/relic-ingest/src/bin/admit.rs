@@ -35,8 +35,13 @@ struct Arguments {
     /// The content-addressed FIDBF object store.
     #[arg(long, env = "RELIC_FIDBF_ROOT", default_value = "/srv/relic-objects")]
     fidbf_root: PathBuf,
+    /// The content-addressed BSim/provenance object store.
+    #[arg(long, env = "RELIC_BSIM_ROOT", default_value = "/srv/relic-data")]
+    bsim_root: PathBuf,
     #[arg(long, env = "RELIC_MAX_OBJECT_BYTES", default_value_t = 64 * 1024 * 1024)]
     max_object_bytes: u64,
+    #[arg(long, env = "RELIC_MAX_BSIM_BUNDLE_BYTES", default_value_t = 256 * 1024 * 1024)]
+    max_bsim_bundle_bytes: u64,
     /// Handle what is pending, then exit.
     #[arg(long)]
     once: bool,
@@ -71,9 +76,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = AdmitConfig {
         staging_dir: &arguments.staging_dir,
         fidbf_root: &arguments.fidbf_root,
+        bsim_root: &arguments.bsim_root,
         integrity_system_user_id: arguments.integrity_system_user_id,
         integrity_signer: &signer,
         max_object_bytes: arguments.max_object_bytes,
+        max_bsim_bundle_bytes: arguments.max_bsim_bundle_bytes,
         max_attempts: 5,
     };
     let mut client = connect(&arguments.database_url)?;

@@ -251,7 +251,10 @@ def database() -> Database:
 @pytest.fixture
 def client(database: Database, object_dirs: "ObjectDirs"):
     settings = make_settings(
-        database.app_url, staging_dir=object_dirs.staging, fidbf_root=object_dirs.store
+        database.app_url,
+        staging_dir=object_dirs.staging,
+        fidbf_root=object_dirs.store,
+        bsim_root=object_dirs.bsim_store,
     )
     with TestClient(create_app(settings)) as test_client:
         yield test_client
@@ -259,18 +262,22 @@ def client(database: Database, object_dirs: "ObjectDirs"):
 
 @dataclass
 class ObjectDirs:
-    """The API's staging directory and the FIDBF object store, for this session."""
+    """The API's staging directory and the FIDBF/BSim object stores."""
 
     staging: Path
     store: Path
+    bsim_store: Path
 
 
 @pytest.fixture(scope="session")
 def object_dirs(tmp_path_factory) -> ObjectDirs:
     root = tmp_path_factory.mktemp("objects")
-    dirs = ObjectDirs(staging=root / "staging", store=root / "store")
+    dirs = ObjectDirs(
+        staging=root / "staging", store=root / "store", bsim_store=root / "bsim-store"
+    )
     dirs.staging.mkdir()
     dirs.store.mkdir()
+    dirs.bsim_store.mkdir()
     return dirs
 
 

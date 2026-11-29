@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     max_submission_bytes: int = Field(4 * 1024 * 1024, ge=1024)
     # One uploaded FIDBF object.
     max_object_bytes: int = Field(64 * 1024 * 1024, ge=1024)
+    # One uploaded BSim signature bundle (.tar.zst).
+    max_bsim_bundle_bytes: int = Field(256 * 1024 * 1024, ge=1024)
     # All staged uploads together; uploads beyond it are refused (507). Also
     # put the staging directory on its own, smaller filesystem
     # (docs/deployment.md): this cap is enforced by the API, a filesystem
@@ -48,12 +50,14 @@ class Settings(BaseSettings):
     max_uploads_per_analyst: int = Field(2, ge=1)
     max_uploads_total: int = Field(8, ge=1)
     upload_bytes_per_analyst_per_day: int = Field(1024 * 1024 * 1024, ge=1024)
-    # FIDBF downloads per account per hour.
+    # Evidence downloads per account per hour (FIDBF and BSim).
     download_rate_limit_per_hour: int = Field(120, ge=1)
     # Uploaded FIDBF objects wait here for relic-admit (read-write mount).
     staging_dir: Path = Path("/var/lib/relic/staging")
     # The content-addressed FIDBF object store (read-only mount).
     fidbf_root: Path = Path("/srv/relic-objects")
+    # BSim/provenance archive store; the API only reads it for downloads.
+    bsim_root: Path = Path("/srv/relic-data")
     # Inclusion proofs are rebuilt from the chain on every request, at a cost
     # proportional to the size of the peak that holds the entry. Peaks above
     # the cap are refused (503, naming an older checkpoint that can prove the

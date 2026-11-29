@@ -66,7 +66,8 @@ def run_admit(database, object_dirs, setup: Setup) -> str:
         [str(ADMIT), "--database-url", database.worker_url, "--once",
          "--integrity-system-user-id", str(setup.system_id),
          "--integrity-key", str(setup.system_key),
-         "--staging-dir", str(object_dirs.staging), "--fidbf-root", str(object_dirs.store)],
+         "--staging-dir", str(object_dirs.staging), "--fidbf-root", str(object_dirs.store),
+         "--bsim-root", str(object_dirs.bsim_store)],
         capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stderr
@@ -231,7 +232,8 @@ def test_upload_rules(client, setup, object_dirs, database):
 
 def test_upload_limit(database, object_dirs, setup):
     settings = make_settings(database.app_url, staging_dir=object_dirs.staging,
-                             fidbf_root=object_dirs.store, max_object_bytes=1024)
+                             fidbf_root=object_dirs.store,
+                             bsim_root=object_dirs.bsim_store, max_object_bytes=1024)
     data = secrets.token_bytes(2048)
     with TestClient(create_app(settings)) as small:
         response = small.put(f"/v1/fidbf-objects/{hashlib.sha256(data).hexdigest()}",
@@ -426,7 +428,8 @@ def test_status_is_private_to_submitter_and_moderators(client, database, setup):
 
 def _small_app(database, object_dirs, **limits) -> TestClient:
     settings = make_settings(database.app_url, staging_dir=object_dirs.staging,
-                             fidbf_root=object_dirs.store, **limits)
+                             fidbf_root=object_dirs.store,
+                             bsim_root=object_dirs.bsim_store, **limits)
     return TestClient(create_app(settings))
 
 
@@ -544,7 +547,8 @@ def test_worker_refuses_to_start_with_the_wrong_integrity_key(database, object_d
     result = subprocess.run(
         [str(ADMIT), "--database-url", database.worker_url, "--once",
          "--integrity-system-user-id", str(setup.system_id), "--integrity-key", str(other_key),
-         "--staging-dir", str(object_dirs.staging), "--fidbf-root", str(object_dirs.store)],
+         "--staging-dir", str(object_dirs.staging), "--fidbf-root", str(object_dirs.store),
+         "--bsim-root", str(object_dirs.bsim_store)],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode != 0 and "integrity account" in result.stderr
@@ -664,6 +668,66 @@ def _integrity_count(database) -> int:
 
 def _exists(database, table: str, key: str, value) -> bool:
     return bool(database.execute(f"SELECT 1 FROM catalogue.{table} WHERE {key} = %s", (value,)))
+
+
+def test_bsim_bundle_upload_is_admitted_and_stored(client, database, object_dirs, setup):
+    """A bundle-level BSim object may link no functions; its archive is stored."""
+    fidbf = admitted_fidbf(client, database, object_dirs, setup)
+    analyst = database.create_user("analyst")
+    headers = bearer(login(client, analyst))
+    data = b"test BSim bundle archive bytes"
+    sha256 = hashlib.sha256(data).hexdigest()
+    md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()
+    storage_path = f"bsim/sha256/{sha256[:2]}/{sha256}.tar.zst"
+    bundle_json = json.dumps(
+        {
+            "bundle": {
+                "sha256": sha256,
+                "md5": md5,
+                "bytes": len(data),
+                "content_sha256": "e" * 64,
+                "member_count": 1,
+                "schema_version": "fidb-bsim-signature-bundle/v1",
+                "storage_path": storage_path,
+            },
+            "library": "testlib",
+            "test_only": True,
+            "signature_valid": False,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    object_sha256, object_md5 = _text_digests(bundle_json)
+    bsim_id = uuid.uuid4()
+    record = encode_fields(BSIM_RECORD, [
+        bsim_id.bytes, analyst.user_id.bytes, fidbf.ids["source"].bytes,
+        object_sha256, object_md5, b"",
+    ])
+    payload = {
+        "bsim_id": str(bsim_id),
+        "analyst_id": str(analyst.user_id),
+        "source_id": str(fidbf.ids["source"]),
+        "object_json": bundle_json,
+        "functions": [],
+        "signature": sign(analyst.key, BSIM_SIGNATURE, record),
+    }
+
+    assert client.put(
+        f"/v1/bsim-objects/{sha256}", content=data, headers=headers
+    ).status_code == 201
+    response = client.post("/v1/bsim", json=payload, headers=headers)
+    assert response.status_code == 202, response.text
+    run_admit(database, object_dirs, setup)
+    assert _outcome(database, bsim_id)[0] == "admitted"
+    assert _exists(database, "bsim", "bsim_id", bsim_id)
+    stored = object_dirs.bsim_store / storage_path
+    assert stored.read_bytes() == data
+
+    download = client.get(f"/v1/bsim/{bsim_id}/download", headers=headers)
+    assert download.status_code == 200, download.text
+    assert download.content == data
+    assert download.headers["x-content-sha256"] == sha256
+    assert download.headers["x-content-md5"] == md5
 
 
 def test_python_built_bsim_and_provenance_are_admitted(client, database, object_dirs, setup):

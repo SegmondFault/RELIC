@@ -17,7 +17,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -31,7 +31,10 @@ use uuid::Uuid;
 
 use crate::{
     IngestError, SignedFidbfIngestManifest, admit_fidbf,
-    objects::{BsimSubmission, ProvenanceSubmission, admit_bsim, admit_provenance},
+    objects::{
+        BsimSubmission, ProvenanceSubmission, admit_bsim, admit_provenance,
+        canonical_bsim_storage_path,
+    },
 };
 
 /// Where an admitted FIDBF object lives, relative to the object root.
@@ -50,9 +53,11 @@ pub fn canonical_fidbf_storage_path(sha256_hex: &str) -> String {
 pub struct AdmitConfig<'a> {
     pub staging_dir: &'a Path,
     pub fidbf_root: &'a Path,
+    pub bsim_root: &'a Path,
     pub integrity_system_user_id: Uuid,
     pub integrity_signer: &'a SystemSigner,
     pub max_object_bytes: u64,
+    pub max_bsim_bundle_bytes: u64,
     /// Transient failures (lost serialization, I/O) before a submission is
     /// rejected anyway.
     pub max_attempts: i32,
@@ -294,6 +299,7 @@ pub fn admit_next(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn admit_one(
     transaction: &mut Transaction<'_>,
     config: &AdmitConfig<'_>,
@@ -327,8 +333,15 @@ fn admit_one(
                     "storage_path must be {expected}"
                 )));
             }
-            let stored =
-                store_object(config, fidbf.sha256.as_str(), fidbf.md5.as_str(), &expected)?;
+            let stored = store_object(
+                config,
+                config.fidbf_root,
+                fidbf.sha256.as_str(),
+                fidbf.md5.as_str(),
+                &expected,
+                ".fidbf",
+                config.max_object_bytes,
+            )?;
             let result = admit_fidbf(
                 transaction,
                 &manifest,
@@ -346,6 +359,29 @@ fn admit_one(
             if submission.analyst_id != analyst_id {
                 return Err(mismatch("Analyst"));
             }
+            let bundle = submission.bundle().map_err(Failure::from)?;
+            if let Some(bundle) = &bundle {
+                if object_sha256 != Some(bundle.sha256.as_str()) {
+                    return Err(mismatch("bundle digest"));
+                }
+                let expected = canonical_bsim_storage_path(bundle.sha256.as_str());
+                if bundle.storage_path != expected {
+                    return Err(Failure::permanent(format!(
+                        "BSim storage_path must be {expected}"
+                    )));
+                }
+                store_object(
+                    config,
+                    config.bsim_root,
+                    bundle.sha256.as_str(),
+                    bundle.md5.as_str(),
+                    &expected,
+                    ".bsim",
+                    config.max_bsim_bundle_bytes,
+                )?;
+            } else if object_sha256.is_some() {
+                return Err(mismatch("bundle metadata"));
+            }
             let admitted = admit_bsim(
                 transaction,
                 &submission,
@@ -355,6 +391,11 @@ fn admit_one(
             Ok(json!({
                 "bsim_id": admitted.id,
                 "function_count": submission.functions.len(),
+                "bundle": bundle.as_ref().map(|bundle| json!({
+                    "sha256": bundle.sha256.as_str(),
+                    "bytes": bundle.bytes,
+                    "member_count": bundle.member_count,
+                })),
                 "sha256": admitted.sha256,
                 "integrity_id": admitted.integrity_id,
                 "chain_hash": admitted.chain_hash,
@@ -392,8 +433,8 @@ fn parse<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, Failure> {
         .map_err(|error| Failure::permanent(format!("invalid payload: {error}")))
 }
 
-fn staged_path(staging_dir: &Path, sha256_hex: &str) -> PathBuf {
-    staging_dir.join(format!("{sha256_hex}.fidbf"))
+fn staged_path(staging_dir: &Path, sha256_hex: &str, suffix: &str) -> PathBuf {
+    staging_dir.join(format!("{sha256_hex}{suffix}"))
 }
 
 /// Copy the staged object into the content-addressed store and return its path.
@@ -404,22 +445,40 @@ fn staged_path(staging_dir: &Path, sha256_hex: &str) -> PathBuf {
 /// have it published as a FIDBF object.
 fn store_object(
     config: &AdmitConfig<'_>,
+    root: &Path,
     sha256_hex: &str,
     md5_hex: &str,
     storage_path: &str,
+    staged_suffix: &str,
+    max_bytes: u64,
 ) -> Result<PathBuf, Failure> {
-    let target = config.fidbf_root.join(storage_path);
+    let relative = Path::new(storage_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(Failure::permanent(
+            "object storage_path must be a plain relative path",
+        ));
+    }
+    let target = root.join(relative);
+    if !target.starts_with(root) {
+        return Err(Failure::permanent(
+            "object storage_path escapes the object root",
+        ));
+    }
     if target.exists() {
         // Content-addressed and immutable: an earlier admission stored it.
         return Ok(target);
     }
-    let staged = staged_path(config.staging_dir, sha256_hex);
+    let staged = staged_path(config.staging_dir, sha256_hex, staged_suffix);
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&staged)
         .map_err(|error| {
-            Failure::permanent(format!("FIDBF object {sha256_hex} is not staged: {error}"))
+            Failure::permanent(format!("object {sha256_hex} is not staged: {error}"))
         })?;
     let metadata = source
         .metadata()
@@ -427,14 +486,13 @@ fn store_object(
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(Failure::permanent("the staged object is not a plain file"));
     }
-    if metadata.len() > config.max_object_bytes {
+    if metadata.len() > max_bytes {
         return Err(Failure::permanent(format!(
-            "the staged object is larger than {} bytes",
-            config.max_object_bytes
+            "the staged object is larger than {max_bytes} bytes"
         )));
     }
 
-    let directory = target.parent().unwrap_or(config.fidbf_root);
+    let directory = target.parent().unwrap_or(root);
     fs::create_dir_all(directory).map_err(|error| Failure::transient(error.to_string()))?;
     let temporary = directory.join(format!(".{sha256_hex}.{}.tmp", Uuid::new_v4()));
     let copied = copy_verified(&mut source, &temporary, sha256_hex, md5_hex).and_then(|()| {
@@ -495,7 +553,9 @@ fn remove_staged_if_unused(client: &mut Client, staging_dir: &Path, sha256_hex: 
         )
         .map_or(1, |row| row.get::<_, i64>(0));
     if pending == 0 {
-        let _ = fs::remove_file(staged_path(staging_dir, sha256_hex));
+        for suffix in [".fidbf", ".bsim"] {
+            let _ = fs::remove_file(staged_path(staging_dir, sha256_hex, suffix));
+        }
     }
 }
 
@@ -530,6 +590,7 @@ pub fn prune_staging(
         let name = entry.file_name().to_string_lossy().into_owned();
         let staged = name
             .strip_suffix(".fidbf")
+            .or_else(|| name.strip_suffix(".bsim"))
             .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
         let partial = Path::new(&name)
             .extension()

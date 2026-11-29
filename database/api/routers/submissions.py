@@ -246,6 +246,46 @@ def canonical_storage_path(sha256: str) -> str:
     return f"{sha256[:2]}/{sha256}.fidbf"
 
 
+def canonical_bsim_storage_path(sha256: str) -> str:
+    """Where relic-admit stores a BSim bundle, relative to the BSim root."""
+    return f"bsim/sha256/{sha256[:2]}/{sha256}.tar.zst"
+
+
+def _bsim_bundle(object_json: str) -> dict[str, Any] | None:
+    """Return and validate the optional bundle metadata in a BSim object."""
+    try:
+        value = json.loads(object_json)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="object_json must be JSON") from error
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=422, detail="object_json must be an object")
+    bundle = value.get("bundle")
+    if bundle is None:
+        return None
+    if not isinstance(bundle, dict):
+        raise HTTPException(status_code=422, detail="object_json.bundle must be an object")
+    for field in ("sha256", "md5", "bytes", "storage_path", "schema_version"):
+        if field not in bundle:
+            raise HTTPException(status_code=422, detail=f"object_json.bundle.{field} is required")
+    sha256 = bundle["sha256"]
+    md5 = bundle["md5"]
+    if not isinstance(sha256, str) or len(sha256) != 64 or any(
+        c not in "0123456789abcdef" for c in sha256
+    ):
+        raise HTTPException(status_code=422, detail="object_json.bundle.sha256 must be lowercase SHA-256")
+    if not isinstance(md5, str) or len(md5) != 32 or any(
+        c not in "0123456789abcdef" for c in md5
+    ):
+        raise HTTPException(status_code=422, detail="object_json.bundle.md5 must be lowercase MD5")
+    if not isinstance(bundle["bytes"], int) or bundle["bytes"] <= 0:
+        raise HTTPException(status_code=422, detail="object_json.bundle.bytes must be positive")
+    if not isinstance(bundle["storage_path"], str) or not bundle["storage_path"]:
+        raise HTTPException(status_code=422, detail="object_json.bundle.storage_path must be non-empty")
+    if not isinstance(bundle["schema_version"], str) or not bundle["schema_version"]:
+        raise HTTPException(status_code=422, detail="object_json.bundle.schema_version must be non-empty")
+    return bundle
+
+
 def _status(row: dict) -> dict:
     row = {key: value for key, value in row.items() if key not in ("payload_json", "analyst_id")}
     return {**row, "status_url": f"/v1/submissions/{row['submission_id']}"}
@@ -313,9 +353,11 @@ async def _stage(
     return _status(row)
 
 
-def _staged_object(settings: Settings, sha256: str) -> os.stat_result | None:
+def _staged_object(
+    settings: Settings, sha256: str, suffix: str = ".fidbf"
+) -> os.stat_result | None:
     try:
-        info = os.lstat(settings.staging_dir / f"{sha256}.fidbf")
+        info = os.lstat(settings.staging_dir / f"{sha256}{suffix}")
     except FileNotFoundError:
         return None
     return info if stat.S_ISREG(info.st_mode) else None
@@ -387,18 +429,78 @@ async def upload_fidbf_object(
     return StagedObject(sha256=sha256, md5=md5, size_bytes=size)
 
 
+@upload_router.put(
+    "/bsim-objects/{sha256}", status_code=201, response_model=StagedObject,
+    responses={200: {"description": "Already staged"}},
+)
+async def upload_bsim_object(
+    sha256: Annotated[str, PathParam(pattern=r"^[0-9a-f]{64}$")],
+    request: Request,
+    response: Response,
+    analyst: UploaderDep,
+    settings: SettingsDep,
+):
+    """Upload a BSim signature bundle (raw ``.tar.zst``) before its signed object.
+
+    Named by its SHA-256, which the body must match. The signed BSim object
+    must contain the canonical ``bsim/sha256/<first two>/<sha256>.tar.zst``
+    storage path and the same digest. The API stages the bytes; relic-admit
+    verifies and moves them to the BSim object root.
+    """
+    try:
+        declared = int(request.headers["content-length"])
+    except (KeyError, ValueError) as error:
+        raise HTTPException(status_code=411, detail="Content-Length is required") from error
+    if declared == 0:
+        raise HTTPException(status_code=422, detail="Empty BSim bundle")
+    if declared > settings.max_bsim_bundle_bytes:
+        raise HTTPException(status_code=413, detail="BSim bundle too large")
+    key = str(analyst.user_id)
+    budget = request.app.state.upload_budget
+    if budget.used(key, _DAY) + declared > settings.upload_bytes_per_analyst_per_day:
+        raise HTTPException(
+            status_code=429, detail="Daily upload budget used up", headers={"Retry-After": "3600"}
+        )
+    if _staging_bytes(settings) + declared > settings.max_staging_bytes:
+        raise HTTPException(status_code=507, detail="Staging area is full; try again later")
+    slots = request.app.state.upload_slots
+    if not slots.acquire(key, settings.max_uploads_per_analyst, settings.max_uploads_total):
+        raise HTTPException(
+            status_code=503 if slots.total >= settings.max_uploads_total else 429,
+            detail="Too many uploads in progress; try again shortly",
+            headers={"Retry-After": "30"},
+        )
+    try:
+        size, md5 = await _receive_object(
+            request, settings, sha256, response,
+            suffix=".bsim", max_bytes=settings.max_bsim_bundle_bytes,
+        )
+    finally:
+        slots.release(key)
+    budget.record(key, size, _DAY)
+    audit.info("BSim bundle staged sha256=%s size=%d analyst=%s", sha256, size, analyst.user_id)
+    return StagedObject(sha256=sha256, md5=md5, size_bytes=size)
+
+
 async def _receive_object(
-    request: Request, settings: Settings, sha256: str, response: Response
+    request: Request,
+    settings: Settings,
+    sha256: str,
+    response: Response,
+    *,
+    suffix: str = ".fidbf",
+    max_bytes: int | None = None,
 ) -> tuple[int, str]:
+    limit = settings.max_object_bytes if max_bytes is None else max_bytes
     part = settings.staging_dir / f"{sha256}.{uuid.uuid4().hex}.part"
-    final = settings.staging_dir / f"{sha256}.fidbf"
+    final = settings.staging_dir / f"{sha256}{suffix}"
     digest, md5, size = hashlib.sha256(), hashlib.md5(usedforsecurity=False), 0
     descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     try:
         with os.fdopen(descriptor, "wb") as output:
             async for chunk in request.stream():
                 size += len(chunk)
-                if size > settings.max_object_bytes:
+                if size > limit:
                     raise HTTPException(status_code=413, detail="Object too large")
                 digest.update(chunk)
                 md5.update(chunk)
@@ -409,7 +511,7 @@ async def _receive_object(
             raise HTTPException(status_code=422, detail="Empty object")
         if digest.hexdigest() != sha256:
             raise HTTPException(status_code=422, detail="Body does not match its SHA-256")
-        if _staged_object(settings, sha256) is not None:
+        if _staged_object(settings, sha256, suffix) is not None:
             response.status_code = 200
         else:
             os.replace(part, final)
@@ -467,20 +569,57 @@ async def submit_fidbf(
     "/bsim", status_code=202, response_model=SubmissionStatus,
     responses={200: {"description": "Identical retry"}},
 )
-async def submit_bsim(request: Request, response: Response, analyst: AnalystDep, conn: ConnDep):
+async def submit_bsim(
+    request: Request, response: Response, analyst: AnalystDep, conn: ConnDep,
+    settings: SettingsDep,
+):
     """Submit a signed BSim object and its function links (``relic-sign-challenge sign-bsim``).
 
-    ``202`` staged; ``200`` identical retry; ``403`` not the caller; ``409``
-    ID reused with another submission; ``422`` invalid.
+    If ``object_json.bundle`` is present, the matching archive must already be
+    staged by ``PUT /v1/bsim-objects/{sha256}``. A bundle-level BSim object may
+    have no function links; the signature index records its individual
+    signatures. ``202`` staged; ``200`` identical retry; ``403`` not the
+    caller; ``409`` ID reused with another submission; ``422`` invalid.
     """
     payload, parsed = await _json_body(request)
     try:
         body = BsimSubmissionIn.model_validate(parsed)
     except ValidationError as error:
         raise _invalid(error) from error
+    bundle = _bsim_bundle(body.object_json)
+    if bundle is None and not body.functions:
+        raise HTTPException(
+            status_code=422,
+            detail="a non-bundle BSim object must link at least one function",
+        )
+    object_sha256: str | None = None
+    if bundle is not None:
+        sha256 = bundle["sha256"]
+        expected_path = canonical_bsim_storage_path(sha256)
+        if bundle["storage_path"] != expected_path:
+            raise HTTPException(
+                status_code=422,
+                detail=f"object_json.bundle.storage_path must be {expected_path}",
+            )
+        staged = _staged_object(settings, sha256, ".bsim")
+        if staged is None:
+            cur = await conn.execute(
+                "SELECT 1 FROM catalogue.bsim WHERE bundle_sha256 = %s", (sha256,)
+            )
+            if await cur.fetchone() is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Upload the BSim bundle first: PUT /v1/bsim-objects/{sha256}",
+                )
+        elif staged.st_size != bundle["bytes"]:
+            raise HTTPException(
+                status_code=422,
+                detail="object_json.bundle.bytes does not match the uploaded bundle",
+            )
+        object_sha256 = sha256
     return await _stage(
         conn, response, kind="bsim", submission_id=body.bsim_id, analyst=analyst,
-        claimed=body.analyst_id, payload=payload,
+        claimed=body.analyst_id, payload=payload, object_sha256=object_sha256,
     )
 
 

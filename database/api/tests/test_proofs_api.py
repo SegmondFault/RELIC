@@ -342,7 +342,11 @@ def test_the_default_checkpoint_is_one_this_server_can_prove(client, database, c
 
 def make_client(database, object_dirs, **overrides):
     settings = make_settings(
-        database.app_url, staging_dir=object_dirs.staging, fidbf_root=object_dirs.store, **overrides
+        database.app_url,
+        staging_dir=object_dirs.staging,
+        fidbf_root=object_dirs.store,
+        bsim_root=object_dirs.bsim_store,
+        **overrides,
     )
     return TestClient(create_app(settings))
 

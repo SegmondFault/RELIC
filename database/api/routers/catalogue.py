@@ -17,6 +17,7 @@ import re
 import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path as FilePath
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -32,7 +33,11 @@ from ..schemas import (
     Binary,
     BinaryComponentAssertion,
     Bsim,
+    BsimCosine,
     BsimDetail,
+    BsimIndexStatus,
+    BsimSignature,
+    BsimSimilarityMatch,
     Classification,
     ClassificationDetail,
     ClassificationTarget,
@@ -496,6 +501,11 @@ async def get_fidbf(fidbf_id: UUID, conn: ConnDep):
 
 
 _CANONICAL_STORAGE = re.compile(r"[0-9a-f]{2}/([0-9a-f]{64})\.fidbf")
+_BSIM_CANONICAL_STORAGE = re.compile(
+    r"bsim/sha256/([0-9a-f]{2})/([0-9a-f]{64})\.tar\.zst"
+)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_MD5 = re.compile(r"[0-9a-f]{32}")
 _CHUNK = 1 << 16
 
 
@@ -505,6 +515,47 @@ def _read_chunks(descriptor: int) -> Iterator[bytes]:
             yield chunk
     finally:
         os.close(descriptor)
+
+
+def _open_bsim_archive(
+    root: FilePath,
+    storage_path: str,
+    sha256: str,
+    expected_bytes: int | None,
+) -> tuple[int, int] | None:
+    """Open a stored BSim archive, refusing anything outside ``root``."""
+    path = FilePath(storage_path)
+    if path.is_absolute():
+        # Legacy/test fixtures predate the canonical relative layout.
+        if not path.name.endswith(".tar.zst"):
+            return None
+        candidate = path
+    else:
+        match = _BSIM_CANONICAL_STORAGE.fullmatch(storage_path)
+        if (
+            match is None
+            or match.group(1) != sha256[:2]
+            or match.group(2) != sha256
+        ):
+            return None
+        candidate = root / path
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or (
+        expected_bytes is not None and info.st_size != expected_bytes
+    ):
+        os.close(descriptor)
+        return None
+    return descriptor, info.st_size
 
 
 @router.get(
@@ -582,6 +633,202 @@ async def list_bsim(
 @router.get("/bsim/{bsim_id}", response_model=BsimDetail)
 async def get_bsim(bsim_id: UUID, conn: ConnDep):
     return await _get(conn, BSIM, bsim_id)
+
+
+@router.get(
+    "/bsim/{bsim_id}/download",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"application/octet-stream": {}}}},
+)
+async def download_bsim(
+    bsim_id: UUID,
+    request: Request,
+    identity: CurrentIdentity,
+    conn: ConnDep,
+    settings: SettingsDep,
+):
+    """The BSim bundle archive's exact bytes.
+
+    ``X-Content-SHA256`` and ``X-Content-MD5`` carry the signed bundle digests
+    for the client to check. ``404`` for an unknown BSim, one without a
+    bundle, or one whose archive is missing; ``410`` once revoked (Moderators
+    can still download it, to investigate); ``429`` past
+    ``download_rate_limit_per_hour`` downloads by this account.
+    """
+    retry_after = request.app.state.rate_limiter.hit(
+        "download", str(identity.user_id), settings.download_rate_limit_per_hour, 3600
+    )
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429, detail="Too many downloads",
+            headers={"Retry-After": str(int(retry_after) + 1)},
+        )
+    cur = await conn.execute(
+        f"""SELECT
+               t.object_data #>> '{{bundle,storage_path}}' AS storage_path,
+               t.object_data #>> '{{bundle,sha256}}' AS sha256,
+               t.object_data #>> '{{bundle,md5}}' AS md5,
+               t.object_data #>> '{{bundle,bytes}}' AS bytes_text,
+               {_revoked("bsim", "bsim_id")}
+             FROM catalogue.bsim AS t
+            WHERE t.bsim_id = %s""",
+        (bsim_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="BSim bundle not available")
+    if row["revoked"] and identity.role != "moderator":
+        raise HTTPException(status_code=410, detail="BSim object has been revoked")
+    storage_path = row["storage_path"]
+    sha256 = row["sha256"]
+    md5 = row["md5"]
+    if (
+        not storage_path
+        or _SHA256.fullmatch(sha256 or "") is None
+        or _MD5.fullmatch(md5 or "") is None
+    ):
+        raise HTTPException(status_code=404, detail="BSim bundle not available")
+    try:
+        expected_bytes = int(row["bytes_text"]) if row["bytes_text"] is not None else None
+        if expected_bytes is not None and expected_bytes < 0:
+            raise ValueError
+    except (TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=404, detail="BSim bundle not available"
+        ) from error
+    opened = _open_bsim_archive(
+        settings.bsim_root, storage_path, sha256, expected_bytes
+    )
+    if opened is None:
+        raise HTTPException(status_code=404, detail="BSim bundle not available")
+    descriptor, size = opened
+    return StreamingResponse(
+        _read_chunks(descriptor),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Length": str(size),
+            "Content-Disposition": f'attachment; filename="{bsim_id}.tar.zst"',
+            "ETag": f'"{sha256}"',
+            "X-Content-SHA256": sha256,
+            "X-Content-MD5": md5,
+        },
+    )
+
+
+_BSIM_SIGNATURE_COLUMNS = """
+    SELECT v.bsim_signature_id, v.bsim_id, v.bsim_vector_id,
+    v.library, v.library_version, v.route_id, v.treatment_id, v.exact_identity,
+    v.test_only, v.signature_valid, v.executable_md5::text AS executable_md5,
+    v.input_name, v.language_id, v.compiler_spec_id, v.function_name,
+    v.entry_address::text AS entry_address, v.callgraph_edge_count,
+    v.feature_count, v.hash_count, v.norm, v.revoked
+      FROM catalogue.bsim_signature_view AS v
+"""
+
+
+@router.get("/bsim/{bsim_id}/signatures", response_model=list[BsimSignature])
+async def list_bsim_signatures(
+    bsim_id: UUID,
+    conn: ConnDep,
+    executable_md5: Md5 | None = None,
+    function_name: str | None = Query(None, max_length=1000),
+    after: UUID | None = None,
+    limit: Limit = 100,
+):
+    """Function signatures inside one BSim bundle, by signature ID."""
+    conditions = ["v.bsim_id = %s"]
+    params: list[Any] = [bsim_id]
+    if executable_md5 is not None:
+        conditions.append("v.executable_md5 = %s")
+        params.append(executable_md5)
+    if function_name is not None:
+        conditions.append("v.function_name = %s")
+        params.append(function_name)
+    if after is not None:
+        conditions.append("v.bsim_signature_id > %s")
+        params.append(after)
+    params.append(limit)
+    cur = await conn.execute(
+        _BSIM_SIGNATURE_COLUMNS
+        + " WHERE " + " AND ".join(conditions)
+        + " ORDER BY v.bsim_signature_id LIMIT %s",
+        params,
+    )
+    return await cur.fetchall()
+
+
+@router.get("/bsim-signatures/{signature_id}", response_model=BsimSignature)
+async def get_bsim_signature(signature_id: UUID, conn: ConnDep):
+    cur = await conn.execute(
+        _BSIM_SIGNATURE_COLUMNS + " WHERE v.bsim_signature_id = %s",
+        (signature_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="BSim signature not found")
+    return row
+
+
+@router.get("/bsim/{bsim_id}/index-status", response_model=BsimIndexStatus)
+async def get_bsim_index_status(bsim_id: UUID, conn: ConnDep):
+    cur = await conn.execute(
+        """SELECT bsim_id, bundle_sha256, source_sha256, status, index_state,
+                  indexed_at, signature_count, distinct_vector_count,
+                  feature_entry_count, error
+             FROM catalogue.bsim_index_status WHERE bsim_id = %s""",
+        (bsim_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="BSim object not found")
+    return row
+
+
+@router.get(
+    "/bsim-signatures/{signature_id}/similar",
+    response_model=list[BsimSimilarityMatch],
+)
+async def similar_bsim_signatures(
+    signature_id: UUID,
+    conn: ConnDep,
+    limit: Limit = 20,
+    min_similarity: float = Query(0.0, ge=0.0, le=1.0),
+    probe_features: int | None = Query(64, ge=1, le=100_000),
+):
+    """Nearest signatures to one stored BSim signature, with evidence metadata."""
+    exists = await conn.execute(
+        "SELECT 1 FROM catalogue.bsim_signature WHERE bsim_signature_id = %s",
+        (signature_id,),
+    )
+    if await exists.fetchone() is None:
+        raise HTTPException(status_code=404, detail="BSim signature not found")
+    cur = await conn.execute(
+        _BSIM_SIGNATURE_COLUMNS.replace(
+            "      FROM catalogue.bsim_signature_view AS v",
+            "      , nearest.similarity, nearest.shared_features"
+            "      FROM catalogue.bsim_nearest_signature(%s, %s, %s, %s) AS nearest"
+            "      JOIN catalogue.bsim_signature_view AS v USING (bsim_signature_id)",
+        )
+        + " ORDER BY nearest.similarity DESC, v.bsim_signature_id",
+        (signature_id, limit, min_similarity, probe_features),
+    )
+    return await cur.fetchall()
+
+
+@router.get("/bsim-signatures/{left_id}/cosine/{right_id}", response_model=BsimCosine)
+async def bsim_signature_cosine(left_id: UUID, right_id: UUID, conn: ConnDep):
+    cur = await conn.execute(
+        """SELECT
+               EXISTS (SELECT 1 FROM catalogue.bsim_signature WHERE bsim_signature_id = %s)
+               AND EXISTS (SELECT 1 FROM catalogue.bsim_signature WHERE bsim_signature_id = %s)
+                   AS found,
+               catalogue.bsim_cosine_signatures(%s, %s) AS similarity""",
+        (left_id, right_id, left_id, right_id),
+    )
+    row = await cur.fetchone()
+    if row is None or not row["found"]:
+        raise HTTPException(status_code=404, detail="BSim signature not found")
+    return {"similarity": row["similarity"]}
 
 
 @router.get("/function-bsim", response_model=list[FunctionBsim])
